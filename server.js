@@ -47,6 +47,7 @@ const users = [
   { id: 21, name: 'Taoheed Ogundapo', username: 'ict@halalfood2021.onmicrosoft.com', licenses: 'Unlicensed' },
   { id: 22, name: 'Taoheed Olalekan', username: 'lekan@halalfood2021.onmicrosoft.com', licenses: 'Unlicensed', hasKey: true },
   { id: 23, name: 'Umme Uroos', username: 'uroos@halalfood2021.onmicrosoft.com', licenses: 'Unlicensed' },
+  { id: 24, name: 'Ameer', username: 'ameer@halalfood2021.onmicrosoft.com', licenses: 'Unlicensed' },
 ];
 
 // MongoDB Connection
@@ -137,15 +138,28 @@ let globalSettings = {
   accountType: 'Nonprofit'
 };
 
-const ADMIN_USER = {
-  email: 'ict@halalfood2021.onmicrosoft.com',
-  password: 'Muhayad2008' // In a real app, this would be hashed
-};
-
 const SUPPORT_ADMIN_USER = {
   email: 'supportadmin@halalfood2021.onmicrosoft.com',
-  password: 'SupportPassword2026'
+  password: 'SupportPassword2026',
+  name: 'Support Administrator',
+  role: 'support'
 };
+
+const LOGIN_USERS = [
+  {
+    email: 'ict@halalfood2021.onmicrosoft.com',
+    password: 'Muhayad2008', // In a real app, this would be hashed
+    name: 'Administrator',
+    role: 'admin'
+  },
+  {
+    email: 'ameer@halalfood2021.onmicrosoft.com',
+    password: '@Ameer2020',
+    name: 'Ameer',
+    role: 'admin'
+  },
+  SUPPORT_ADMIN_USER
+];
 
 const JWT_SECRET = process.env.JWT_SECRET || 'microsoft_admin_secret_key';
 
@@ -169,29 +183,25 @@ const verifyToken = (req, res, next) => {
 
 // Routes
 app.post('/api/login', async (req, res) => {
-  const { email, password } = req.body;
+  const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+  const password = typeof req.body?.password === 'string' ? req.body.password : '';
 
-  if (email === ADMIN_USER.email && password === ADMIN_USER.password) {
-    const token = jwt.sign({ email: ADMIN_USER.email, role: 'admin' }, JWT_SECRET, { expiresIn: '1h' });
-    res.json({
-      token,
-      user: {
-        email: ADMIN_USER.email,
-        name: 'Administrator'
-      }
-    });
-  } else if (email === SUPPORT_ADMIN_USER.email && password === SUPPORT_ADMIN_USER.password) {
-    const token = jwt.sign({ email: SUPPORT_ADMIN_USER.email, role: 'support' }, JWT_SECRET, { expiresIn: '1h' });
-    res.json({
-      token,
-      user: {
-        email: SUPPORT_ADMIN_USER.email,
-        name: 'Support Administrator'
-      }
-    });
-  } else {
-    res.status(401).json({ message: 'Invalid email or password' });
+  const matched = LOGIN_USERS.find(
+    (acct) => acct.email.toLowerCase() === email && acct.password === password
+  );
+
+  if (!matched) {
+    return res.status(401).json({ message: 'Invalid email or password' });
   }
+
+  const token = jwt.sign({ email: matched.email, role: matched.role }, JWT_SECRET, { expiresIn: '7d' });
+  return res.json({
+    token,
+    user: {
+      email: matched.email,
+      name: matched.name
+    }
+  });
 });
 
 app.get('/api/users', verifyToken, (req, res) => {
