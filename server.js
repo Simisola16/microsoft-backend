@@ -1,12 +1,15 @@
 const express = require('express');
 const cors = require('cors');
 const jwt = require('jsonwebtoken');
-const bcrypt = require('bcryptjs');
 const path = require('path');
-const fs = require('fs');
 const mongoose = require('mongoose');
 const morgan = require('morgan');
 require('dotenv').config();
+
+const { Ticket, ManagedUser, AdminActivity, AdminConfig } = require('./models');
+const { ensureUsersSeeded } = require('./seedData');
+const { getEffectiveMailConfig, sendAdminNotificationEmail } = require('./mailer');
+const { actorFromReq, recordAdminActivity } = require('./activityLogger');
 
 const app = express();
 const PORT = process.env.PORT || 5000;
@@ -15,66 +18,20 @@ app.use(cors());
 app.use(morgan('dev'));
 app.use(express.json());
 app.use('/invoice', express.static(path.join(__dirname, 'invoice'), {
-  setHeaders: (res, path) => {
-    if (path.endsWith('.pdf')) {
+  setHeaders: (res, filePath) => {
+    if (filePath.endsWith('.pdf')) {
       res.setHeader('Content-Disposition', 'attachment');
     }
   }
 }));
 
-// Mock Data
-const users = [
-  { id: 1, name: 'Akbar Hussain', username: 'akbar@halalfood2021.onmicrosoft.com', licenses: 'Unlicensed' },
-  { id: 2, name: 'Ali Niaz', username: 'ali@halalfood2021.onmicrosoft.com', licenses: 'Unlicensed' },
-  { id: 3, name: 'Amir Masoom', username: 'amir@halalfood2021.onmicrosoft.com', licenses: 'Unlicensed' },
-  { id: 4, name: 'Caner Guzelgonul', username: 'Caner@halalfood2021.onmicrosoft.com', licenses: 'Unlicensed' },
-  { id: 5, name: 'Enas Alqatarneh (HFA)', username: 'enas@halalfood2021.onmicrosoft.com', licenses: 'Unlicensed' },
-  { id: 6, name: 'Haidir H', username: 'haidir@halalfood2021.onmicrosoft.com', licenses: 'Unlicensed' },
-  { id: 7, name: 'Hameed Yakubu', username: 'Hameed@halalfood2021.onmicrosoft.com', licenses: 'Unlicensed' },
-  { id: 8, name: 'Hifza Ibrahim', username: 'hifza@halalfood2021.onmicrosoft.com', licenses: 'Unlicensed' },
-  { id: 9, name: 'Imtiaz Hussain', username: 'imtiaz@halalfood2021.onmicrosoft.com', licenses: 'Unlicensed' },
-  { id: 10, name: 'Jaweria Asad', username: 'jaweria@halalfood2021.onmicrosoft.com', licenses: 'Unlicensed' },
-  { id: 11, name: 'Khadija Xie', username: 'Khadija@halalfood2021.onmicrosoft.com', licenses: 'Unlicensed' },
-  { id: 12, name: 'Mufty AbdulWahab', username: 'wahab@halalfood2021.onmicrosoft.com', licenses: 'Unlicensed' },
-  { id: 13, name: 'Muhammed Amir', username: 'muhammed@halalfood2021.onmicrosoft.com', licenses: 'Unlicensed' },
-  { id: 14, name: 'Rashid Abasi', username: 'rashid@halalfood2021.onmicrosoft.com', licenses: 'Unlicensed' },
-  { id: 15, name: 'Riaz Patel', username: 'riaz@halalfood2021.onmicrosoft.com', licenses: 'Unlicensed' },
-  { id: 16, name: 'Sadia Anjum', username: 'sadia@halalfood2021.onmicrosoft.com', licenses: 'Unlicensed' },
-  { id: 17, name: 'Shabeeb Ali', username: 'shabeeb@halalfood2021.onmicrosoft.com', licenses: 'Unlicensed' },
-  { id: 18, name: 'Shahriar Ahmed Sizan', username: 'shahriar@halalfood2021.onmicrosoft.com', licenses: 'Unlicensed' },
-  { id: 19, name: 'Shehab Udeen', username: 'shehab@halalfood2021.onmicrosoft.com', licenses: 'Unlicensed' },
-  { id: 20, name: 'Shirin Aghaei', username: 'shirin@halalfood2021.onmicrosoft.com', licenses: 'Unlicensed' },
-  { id: 21, name: 'Taoheed Ogundapo', username: 'ict@halalfood2021.onmicrosoft.com', licenses: 'Unlicensed' },
-  { id: 22, name: 'Taoheed Olalekan', username: 'lekan@halalfood2021.onmicrosoft.com', licenses: 'Unlicensed', hasKey: true },
-  { id: 23, name: 'Umme Uroos', username: 'uroos@halalfood2021.onmicrosoft.com', licenses: 'Unlicensed' },
-  { id: 24, name: 'Ameer', username: 'ameer@halalfood2021.onmicrosoft.com', licenses: 'Unlicensed' },
-];
-
 // MongoDB Connection
 mongoose.connect(process.env.MONGODB_URI)
-  .then(() => console.log('Successfully connected to MongoDB Atlas'))
+  .then(async () => {
+    console.log('Successfully connected to MongoDB Atlas');
+    await ensureUsersSeeded();
+  })
   .catch(err => console.error('MongoDB connection error:', err));
-
-// Ticket Schema
-const ticketSchema = new mongoose.Schema({
-  title: String,
-  description: String,
-  severity: { type: String, default: 'Normal' },
-  email: String,
-  phone: String,
-  status: { type: String, default: 'Open' },
-  createdAt: { type: Date, default: Date.now },
-  replies: [{
-    message: String,
-    sender: String,
-    createdAt: { type: Date, default: Date.now }
-  }]
-}, {
-  toJSON: { virtuals: true },
-  toObject: { virtuals: true }
-});
-
-const Ticket = mongoose.model('Ticket', ticketSchema);
 
 const billingAccounts = [
   { id: 1, name: 'Halal Food Authority', location: 'London, LONDON GB', status: 'Active', type: 'Microsoft Customer Agreement' },
@@ -148,7 +105,7 @@ const SUPPORT_ADMIN_USER = {
 const LOGIN_USERS = [
   {
     email: 'ict@halalfood2021.onmicrosoft.com',
-    password: 'Muhayad2008', // In a real app, this would be hashed
+    password: 'Muhayad2008',
     name: 'Administrator',
     role: 'admin'
   },
@@ -163,7 +120,6 @@ const LOGIN_USERS = [
 
 const JWT_SECRET = process.env.JWT_SECRET || 'microsoft_admin_secret_key';
 
-// Middleware to verify token
 const verifyToken = (req, res, next) => {
   const authHeader = req.headers['authorization'];
   if (!authHeader || !authHeader.startsWith('Bearer ')) {
@@ -181,31 +137,621 @@ const verifyToken = (req, res, next) => {
   }
 };
 
+function escapeRegex(str) {
+  return String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+async function findUserByAnyId(id) {
+  if (!id) return null;
+  if (mongoose.Types.ObjectId.isValid(id)) {
+    const byObjId = await ManagedUser.findById(id);
+    if (byObjId) return byObjId;
+  }
+  const numId = Number(id);
+  if (!Number.isNaN(numId)) {
+    return ManagedUser.findOne({ legacyId: numId });
+  }
+  return null;
+}
+
+function generatePlainPassword(length = 12) {
+  const upper = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
+  const lower = 'abcdefghijkmnopqrstuvwxyz';
+  const digits = '23456789';
+  const symbols = '!@#$%&*';
+  const all = upper + lower + digits + symbols;
+  let pw =
+    upper[Math.floor(Math.random() * upper.length)] +
+    lower[Math.floor(Math.random() * lower.length)] +
+    digits[Math.floor(Math.random() * digits.length)] +
+    symbols[Math.floor(Math.random() * symbols.length)];
+  for (let i = pw.length; i < length; i++) {
+    pw += all[Math.floor(Math.random() * all.length)];
+  }
+  return pw;
+}
+
 // Routes
 app.post('/api/login', async (req, res) => {
   const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
   const password = typeof req.body?.password === 'string' ? req.body.password : '';
 
-  const matched = LOGIN_USERS.find(
+  let matched = LOGIN_USERS.find(
     (acct) => acct.email.toLowerCase() === email && acct.password === password
   );
+
+  if (!matched && email && password) {
+    try {
+      await ensureUsersSeeded();
+      const dbUser = await ManagedUser.findOne({
+        username: new RegExp(`^${escapeRegex(email)}$`, 'i'),
+        status: 'Active',
+      });
+      if (dbUser && dbUser.password && dbUser.password === password && dbUser.signInStatus !== 'Blocked') {
+        matched = {
+          email: dbUser.username,
+          name: dbUser.name,
+          role: 'admin',
+        };
+      }
+    } catch (err) {
+      console.error('DB login check error:', err);
+    }
+  }
 
   if (!matched) {
     return res.status(401).json({ message: 'Invalid email or password' });
   }
 
-  const token = jwt.sign({ email: matched.email, role: matched.role }, JWT_SECRET, { expiresIn: '7d' });
+  const token = jwt.sign(
+    { email: matched.email, name: matched.name, role: matched.role },
+    JWT_SECRET,
+    { expiresIn: '7d' }
+  );
+
+  try {
+    await recordAdminActivity({
+      actionType: 'USER_LOGIN',
+      category: 'Auth',
+      title: 'Admin sign-in',
+      description: `${matched.name} (${matched.email}) signed in to Microsoft 365 Admin Center.`,
+      actor: { name: matched.name, email: matched.email, role: matched.role },
+      target: { displayName: matched.name, username: matched.email },
+      details: {
+        email: matched.email,
+        name: matched.name,
+        role: matched.role,
+      },
+    });
+  } catch (err) {
+    console.error('Activity log login error:', err);
+  }
+
   return res.json({
     token,
     user: {
       email: matched.email,
-      name: matched.name
+      name: matched.name,
+      role: matched.role,
     }
   });
 });
 
-app.get('/api/users', verifyToken, (req, res) => {
-  res.json(users);
+// Active Users
+app.get('/api/users', verifyToken, async (req, res) => {
+  try {
+    await ensureUsersSeeded();
+    const activeUsers = await ManagedUser.find({ status: 'Active' }).sort({ createdAt: -1, legacyId: 1 });
+    res.json(activeUsers);
+  } catch (err) {
+    console.error('Fetch active users error:', err);
+    res.status(500).json({ message: 'Error fetching active users', error: err.message });
+  }
+});
+
+// Deleted Users
+app.get('/api/users/deleted', verifyToken, async (req, res) => {
+  try {
+    await ensureUsersSeeded();
+    const deletedUsers = await ManagedUser.find({ status: 'Deleted' }).sort({ deletedAt: -1, updatedAt: -1 });
+    res.json(deletedUsers);
+  } catch (err) {
+    console.error('Fetch deleted users error:', err);
+    res.status(500).json({ message: 'Error fetching deleted users', error: err.message });
+  }
+});
+
+// Add a User
+app.post('/api/users', verifyToken, async (req, res) => {
+  try {
+    await ensureUsersSeeded();
+    const firstName = String(req.body?.firstName || '').trim();
+    const lastName = String(req.body?.lastName || '').trim();
+    const displayName = String(req.body?.displayName || '').trim() || `${firstName} ${lastName}`.trim();
+    const domain = String(req.body?.domain || 'halalfoodauthority.com').trim();
+    const alias = String(req.body?.alias || '').trim();
+    const username = String(req.body?.username || (alias ? `${alias}@${domain}` : '')).trim();
+    const productLicense = String(req.body?.productLicense || req.body?.license || 'Unlicensed').trim();
+    const password = String(req.body?.password || '').trim() || generatePlainPassword();
+    const requireChangePassword = Boolean(req.body?.requireChangePassword);
+
+    if (!displayName || !username) {
+      return res.status(400).json({ message: 'Display name and username are required.' });
+    }
+
+    const existing = await ManagedUser.findOne({
+      username: new RegExp(`^${escapeRegex(username)}$`, 'i'),
+    });
+    if (existing) {
+      return res.status(409).json({ message: `A user with username "${username}" already exists.` });
+    }
+
+    const created = new ManagedUser({
+      firstName,
+      lastName,
+      name: displayName,
+      username,
+      domain,
+      licenses: productLicense,
+      password, // Stored unhashed as explicitly requested
+      requireChangePassword,
+      signInStatus: 'Allowed',
+      location: 'United Kingdom',
+      groups: ['Halal Food Authority'],
+      roles: ['User (no administrator access)'],
+      status: 'Active',
+    });
+
+    await created.save();
+
+    const activity = await recordAdminActivity({
+      actionType: 'USER_ADDED',
+      category: 'Users',
+      title: 'New user added',
+      description: `User ${displayName} (${username}) was created with ${productLicense}.`,
+      actor: actorFromReq(req),
+      target: {
+        userId: created.id,
+        firstName,
+        lastName,
+        displayName,
+        username,
+        domain,
+        licenses: productLicense,
+      },
+      details: {
+        firstName,
+        lastName,
+        displayName,
+        username,
+        domain,
+        productLicense,
+        password, // Unhashed plaintext password for admin visibility & email
+        requireChangePassword,
+      },
+    });
+
+    res.status(201).json({ user: created, activity });
+  } catch (err) {
+    console.error('Create user error:', err);
+    res.status(500).json({ message: 'Error creating user', error: err.message });
+  }
+});
+
+// Reset / Update User Password
+app.patch('/api/users/:id/password', verifyToken, async (req, res) => {
+  try {
+    const user = await findUserByAnyId(req.params.id);
+    if (!user) return res.status(404).json({ message: 'User not found' });
+
+    const autoGenerated = Boolean(req.body?.autoGenerated);
+    const providedPw = String(req.body?.password || req.body?.newPassword || '').trim();
+    const newPassword = providedPw || generatePlainPassword();
+    const requireChangePassword = Boolean(req.body?.requireChangePassword);
+
+    user.password = newPassword; // Stored unhashed as requested
+    user.requireChangePassword = requireChangePassword;
+    await user.save();
+
+    const activity = await recordAdminActivity({
+      actionType: 'PASSWORD_UPDATED',
+      category: 'Security',
+      title: 'Password updated',
+      description: `Password was updated for ${user.name} (${user.username}).`,
+      actor: actorFromReq(req),
+      target: {
+        userId: user.id,
+        firstName: user.firstName,
+        lastName: user.lastName,
+        displayName: user.name,
+        username: user.username,
+        domain: user.domain,
+        licenses: user.licenses,
+      },
+      details: {
+        displayName: user.name,
+        username: user.username,
+        newPassword, // Unhashed plaintext password
+        autoGenerated,
+        requireChangePassword,
+      },
+    });
+
+    res.json({ user, activity });
+  } catch (err) {
+    console.error('Reset password error:', err);
+    res.status(500).json({ message: 'Error updating password', error: err.message });
+  }
+});
+
+// Delete Users (Soft delete -> moves to Deleted Users page)
+app.post('/api/users/delete', verifyToken, async (req, res) => {
+  try {
+    const ids = Array.isArray(req.body?.ids) ? req.body.ids : [];
+    if (ids.length === 0) {
+      return res.status(400).json({ message: 'Provide at least one user ID to delete.' });
+    }
+
+    const deletedUsers = [];
+    const activities = [];
+    const now = new Date();
+
+    for (const id of ids) {
+      const user = await findUserByAnyId(id);
+      if (!user || user.status === 'Deleted') continue;
+
+      user.status = 'Deleted';
+      user.deletedAt = now;
+      user.deletedBy = req.user?.email || 'Administrator';
+      await user.save();
+      deletedUsers.push(user);
+
+      const activity = await recordAdminActivity({
+        actionType: 'USER_DELETED',
+        category: 'Users',
+        title: 'User deleted',
+        description: `${user.name} (${user.username}) was deleted and moved to Deleted users.`,
+        actor: actorFromReq(req),
+        target: {
+          userId: user.id,
+          firstName: user.firstName,
+          lastName: user.lastName,
+          displayName: user.name,
+          username: user.username,
+          domain: user.domain,
+          licenses: user.licenses,
+        },
+        details: {
+          displayName: user.name,
+          username: user.username,
+          domain: user.domain,
+          licenses: user.licenses,
+          deletedAt: now.toISOString(),
+          movedToDeletedUsers: true,
+        },
+      });
+      activities.push(activity);
+    }
+
+    res.json({ deletedUsers, activities });
+  } catch (err) {
+    console.error('Delete users error:', err);
+    res.status(500).json({ message: 'Error deleting users', error: err.message });
+  }
+});
+
+// Restore Deleted User
+app.post('/api/users/:id/restore', verifyToken, async (req, res) => {
+  try {
+    const user = await findUserByAnyId(req.params.id);
+    if (!user) return res.status(404).json({ message: 'User not found' });
+
+    user.status = 'Active';
+    user.deletedAt = null;
+    user.deletedBy = '';
+    await user.save();
+
+    const activity = await recordAdminActivity({
+      actionType: 'USER_RESTORED',
+      category: 'Users',
+      title: 'User restored',
+      description: `${user.name} (${user.username}) was restored from Deleted users back to Active users.`,
+      actor: actorFromReq(req),
+      target: {
+        userId: user.id,
+        firstName: user.firstName,
+        lastName: user.lastName,
+        displayName: user.name,
+        username: user.username,
+        domain: user.domain,
+        licenses: user.licenses,
+      },
+      details: {
+        displayName: user.name,
+        username: user.username,
+        domain: user.domain,
+        licenses: user.licenses,
+      },
+    });
+
+    res.json({ user, activity });
+  } catch (err) {
+    console.error('Restore user error:', err);
+    res.status(500).json({ message: 'Error restoring user', error: err.message });
+  }
+});
+
+// Permanently Delete User
+app.delete('/api/users/:id/permanent', verifyToken, async (req, res) => {
+  try {
+    const user = await findUserByAnyId(req.params.id);
+    if (!user) return res.status(404).json({ message: 'User not found' });
+
+    const snapshot = {
+      id: user.id,
+      firstName: user.firstName,
+      lastName: user.lastName,
+      name: user.name,
+      username: user.username,
+      domain: user.domain,
+      licenses: user.licenses,
+    };
+
+    await ManagedUser.deleteOne({ _id: user._id });
+
+    const activity = await recordAdminActivity({
+      actionType: 'USER_PERMANENTLY_DELETED',
+      category: 'Users',
+      title: 'User permanently deleted',
+      description: `${snapshot.name} (${snapshot.username}) was permanently deleted.`,
+      actor: actorFromReq(req),
+      target: {
+        userId: snapshot.id,
+        firstName: snapshot.firstName,
+        lastName: snapshot.lastName,
+        displayName: snapshot.name,
+        username: snapshot.username,
+        domain: snapshot.domain,
+        licenses: snapshot.licenses,
+      },
+      details: {
+        displayName: snapshot.name,
+        username: snapshot.username,
+        domain: snapshot.domain,
+        licenses: snapshot.licenses,
+        permanent: true,
+      },
+    });
+
+    res.json({ message: 'User permanently deleted', activity });
+  } catch (err) {
+    console.error('Permanent delete user error:', err);
+    res.status(500).json({ message: 'Error permanently deleting user', error: err.message });
+  }
+});
+
+// Toggle Sign-in Status (Block / Unblock)
+app.patch('/api/users/:id/signin-status', verifyToken, async (req, res) => {
+  try {
+    const user = await findUserByAnyId(req.params.id);
+    if (!user) return res.status(404).json({ message: 'User not found' });
+
+    const nextStatus = req.body?.signInStatus === 'Blocked' ? 'Blocked' : 'Allowed';
+    const prevStatus = user.signInStatus;
+    user.signInStatus = nextStatus;
+    await user.save();
+
+    const activity = await recordAdminActivity({
+      actionType: 'USER_SIGNIN_UPDATED',
+      category: 'Security',
+      title: nextStatus === 'Blocked' ? 'User sign-in blocked' : 'User sign-in allowed',
+      description: `Sign-in status for ${user.name} (${user.username}) changed from ${prevStatus} to ${nextStatus}.`,
+      actor: actorFromReq(req),
+      target: {
+        userId: user.id,
+        displayName: user.name,
+        username: user.username,
+        domain: user.domain,
+      },
+      details: {
+        displayName: user.name,
+        username: user.username,
+        previousStatus: prevStatus,
+        signInStatus: nextStatus,
+      },
+    });
+
+    res.json({ user, activity });
+  } catch (err) {
+    console.error('Update sign-in status error:', err);
+    res.status(500).json({ message: 'Error updating sign-in status', error: err.message });
+  }
+});
+
+// Update User Licenses
+app.patch('/api/users/:id/licenses', verifyToken, async (req, res) => {
+  try {
+    const user = await findUserByAnyId(req.params.id);
+    if (!user) return res.status(404).json({ message: 'User not found' });
+
+    const prevLicenses = user.licenses;
+    const nextLicenses = String(req.body?.licenses || 'Unlicensed').trim() || 'Unlicensed';
+    user.licenses = nextLicenses;
+    await user.save();
+
+    const activity = await recordAdminActivity({
+      actionType: 'USER_LICENSE_UPDATED',
+      category: 'Billing',
+      title: 'User licenses updated',
+      description: `Licenses updated for ${user.name} (${user.username}).`,
+      actor: actorFromReq(req),
+      target: {
+        userId: user.id,
+        displayName: user.name,
+        username: user.username,
+        domain: user.domain,
+        licenses: nextLicenses,
+      },
+      details: {
+        displayName: user.name,
+        username: user.username,
+        previousLicenses: prevLicenses,
+        newLicenses: nextLicenses,
+      },
+    });
+
+    res.json({ user, activity });
+  } catch (err) {
+    console.error('Update user licenses error:', err);
+    res.status(500).json({ message: 'Error updating licenses', error: err.message });
+  }
+});
+
+// Admin Activity & Notification Feed (/administrator)
+app.get('/api/admin/activities', verifyToken, async (req, res) => {
+  try {
+    const { actionType, category, unreadOnly, limit } = req.query;
+    const query = {};
+    if (actionType && actionType !== 'ALL') query.actionType = actionType;
+    if (category && category !== 'ALL') query.category = category;
+    if (unreadOnly === 'true') query.isRead = false;
+
+    const maxItems = Math.min(Number(limit) || 200, 500);
+    const [activities, unreadCount, totalCount] = await Promise.all([
+      AdminActivity.find(query).sort({ createdAt: -1 }).limit(maxItems),
+      AdminActivity.countDocuments({ isRead: false }),
+      AdminActivity.countDocuments(),
+    ]);
+
+    res.json({ activities, unreadCount, totalCount });
+  } catch (err) {
+    console.error('Fetch admin activities error:', err);
+    res.status(500).json({ message: 'Error fetching admin activities', error: err.message });
+  }
+});
+
+app.post('/api/admin/activities', verifyToken, async (req, res) => {
+  try {
+    const { actionType, category, title, description, target, details } = req.body || {};
+    if (!actionType || !title || !description) {
+      return res.status(400).json({ message: 'actionType, title, and description are required.' });
+    }
+    const activity = await recordAdminActivity({
+      actionType,
+      category: category || 'General',
+      title,
+      description,
+      actor: actorFromReq(req),
+      target: target || {},
+      details: details || {},
+    });
+    res.status(201).json(activity);
+  } catch (err) {
+    console.error('Record activity error:', err);
+    res.status(500).json({ message: 'Error recording activity', error: err.message });
+  }
+});
+
+app.patch('/api/admin/activities/read-all', verifyToken, async (req, res) => {
+  try {
+    await AdminActivity.updateMany({ isRead: false }, { $set: { isRead: true } });
+    res.json({ message: 'All notifications marked as read' });
+  } catch (err) {
+    res.status(500).json({ message: 'Error marking notifications as read' });
+  }
+});
+
+app.patch('/api/admin/activities/:id/read', verifyToken, async (req, res) => {
+  try {
+    const activity = await AdminActivity.findByIdAndUpdate(
+      req.params.id,
+      { $set: { isRead: true } },
+      { new: true }
+    );
+    if (!activity) return res.status(404).json({ message: 'Activity not found' });
+    res.json(activity);
+  } catch (err) {
+    res.status(500).json({ message: 'Error updating notification' });
+  }
+});
+
+app.post('/api/admin/activities/:id/resend-email', verifyToken, async (req, res) => {
+  try {
+    const activity = await AdminActivity.findById(req.params.id);
+    if (!activity) return res.status(404).json({ message: 'Activity not found' });
+    activity.emailNotification = await sendAdminNotificationEmail(activity);
+    await activity.save();
+    res.json(activity);
+  } catch (err) {
+    res.status(500).json({ message: 'Error resending email notification', error: err.message });
+  }
+});
+
+app.get('/api/admin/email-config', verifyToken, async (req, res) => {
+  try {
+    const cfg = await getEffectiveMailConfig();
+    res.json({
+      hasApiKey: cfg.hasApiKey,
+      adminEmail: cfg.adminEmail,
+      fromEmail: cfg.fromEmail,
+      emailEnabled: cfg.emailEnabled,
+      notifyOnLogin: cfg.notifyOnLogin,
+    });
+  } catch (err) {
+    res.status(500).json({ message: 'Error reading email configuration' });
+  }
+});
+
+app.put('/api/admin/email-config', verifyToken, async (req, res) => {
+  try {
+    const adminEmail = String(req.body?.adminEmail ?? '').trim();
+    const fromEmail = String(req.body?.fromEmail ?? '').trim();
+    const emailEnabled = req.body?.emailEnabled !== undefined ? Boolean(req.body.emailEnabled) : true;
+    const notifyOnLogin = req.body?.notifyOnLogin !== undefined ? Boolean(req.body.notifyOnLogin) : true;
+
+    await AdminConfig.findOneAndUpdate(
+      { key: 'default' },
+      {
+        $set: {
+          adminEmail,
+          fromEmail,
+          emailEnabled,
+          notifyOnLogin,
+        }
+      },
+      { upsert: true, new: true }
+    );
+
+    const cfg = await getEffectiveMailConfig();
+    res.json({
+      hasApiKey: cfg.hasApiKey,
+      adminEmail: cfg.adminEmail,
+      fromEmail: cfg.fromEmail,
+      emailEnabled: cfg.emailEnabled,
+      notifyOnLogin: cfg.notifyOnLogin,
+    });
+  } catch (err) {
+    res.status(500).json({ message: 'Error updating email configuration', error: err.message });
+  }
+});
+
+app.post('/api/admin/test-email', verifyToken, async (req, res) => {
+  try {
+    const activity = await recordAdminActivity({
+      actionType: 'TEST_EMAIL',
+      category: 'System',
+      title: 'Test admin email notification',
+      description: 'Test notification triggered from /administrator to verify Resend delivery.',
+      actor: actorFromReq(req),
+      details: {
+        triggeredFrom: '/administrator',
+        note: 'Resend email verification test',
+      },
+    });
+    res.json({ activity });
+  } catch (err) {
+    res.status(500).json({ message: 'Error sending test email', error: err.message });
+  }
 });
 
 app.get('/api/billing-accounts', verifyToken, (req, res) => {
@@ -248,6 +794,24 @@ app.post('/api/tickets', verifyToken, async (req, res) => {
       phone
     });
     await newTicket.save();
+
+    await recordAdminActivity({
+      actionType: 'TICKET_CREATED',
+      category: 'Support',
+      title: 'Support ticket created',
+      description: `Support ticket "${title}" created by ${email}.`,
+      actor: actorFromReq(req),
+      target: { displayName: title, username: email },
+      details: {
+        ticketId: newTicket.id,
+        title,
+        severity: severity || 'Normal',
+        email,
+        phone: phone || 'N/A',
+        description,
+      },
+    });
+
     res.status(201).json(newTicket);
   } catch (err) {
     res.status(500).json({ message: 'Error creating ticket' });
@@ -264,13 +828,27 @@ app.patch('/api/tickets/:id/reply', verifyToken, async (req, res) => {
     const ticket = await Ticket.findById(id);
     if (!ticket) return res.status(404).json({ message: 'Ticket not found' });
 
-    ticket.replies.push({
-      message,
-      sender: req.user.email === SUPPORT_ADMIN_USER.email ? 'Microsoft Support' : 'Customer'
-    });
-    
+    const sender = req.user.email === SUPPORT_ADMIN_USER.email ? 'Microsoft Support' : 'Customer';
+    ticket.replies.push({ message, sender });
     ticket.status = req.user.email === SUPPORT_ADMIN_USER.email ? 'In Progress' : 'Open';
     await ticket.save();
+
+    await recordAdminActivity({
+      actionType: 'TICKET_REPLIED',
+      category: 'Support',
+      title: 'Support ticket reply added',
+      description: `${sender} replied to ticket "${ticket.title}".`,
+      actor: actorFromReq(req),
+      target: { displayName: ticket.title, username: ticket.email },
+      details: {
+        ticketId: ticket.id,
+        ticketTitle: ticket.title,
+        sender,
+        message,
+        status: ticket.status,
+      },
+    });
+
     res.json(ticket);
   } catch (err) {
     res.status(500).json({ message: 'Error adding reply' });
@@ -279,21 +857,54 @@ app.patch('/api/tickets/:id/reply', verifyToken, async (req, res) => {
 
 app.delete('/api/tickets/:id', verifyToken, async (req, res) => {
   if (req.user.role !== 'support') return res.status(403).json({ message: 'Access denied. Support only.' });
-  
+
   const { id } = req.params;
   try {
     const ticket = await Ticket.findByIdAndDelete(id);
     if (!ticket) return res.status(404).json({ message: 'Ticket not found' });
+
+    await recordAdminActivity({
+      actionType: 'TICKET_DELETED',
+      category: 'Support',
+      title: 'Support ticket deleted',
+      description: `Support ticket "${ticket.title}" was deleted.`,
+      actor: actorFromReq(req),
+      target: { displayName: ticket.title, username: ticket.email },
+      details: {
+        ticketId: id,
+        ticketTitle: ticket.title,
+        customerEmail: ticket.email,
+      },
+    });
+
     res.json({ message: 'Ticket deleted successfully' });
   } catch (err) {
     res.status(500).json({ message: 'Error deleting ticket' });
   }
 });
 
-app.patch('/api/settings', verifyToken, (req, res) => {
+app.patch('/api/settings', verifyToken, async (req, res) => {
   const { accountType } = req.body;
   if (accountType) {
+    const prevType = globalSettings.accountType;
     globalSettings.accountType = accountType;
+
+    try {
+      await recordAdminActivity({
+        actionType: 'SETTINGS_UPDATED',
+        category: 'Settings',
+        title: 'Billing account type updated',
+        description: `Account type changed from ${prevType} to ${accountType}.`,
+        actor: actorFromReq(req),
+        details: {
+          previousAccountType: prevType,
+          accountType,
+        },
+      });
+    } catch (err) {
+      console.error('Activity log settings error:', err);
+    }
+
     res.json({ message: `Account type updated to ${accountType}`, settings: globalSettings });
   } else {
     res.status(400).json({ message: 'Invalid data' });
@@ -304,7 +915,7 @@ app.get('/', (req, res) => {
   res.send('Microsoft Admin Center Backend API is running...');
 });
 
-if (!process.env.VERCEL) {
+if (require.main === module && !process.env.VERCEL) {
   app.listen(PORT, () => {
     console.log(`Server is running on port ${PORT}`);
   });
