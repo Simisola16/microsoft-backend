@@ -704,8 +704,6 @@ app.get('/api/admin/email-config', verifyToken, async (req, res) => {
 
 app.put('/api/admin/email-config', verifyToken, async (req, res) => {
   try {
-    const adminEmail = String(req.body?.adminEmail ?? '').trim();
-    const fromEmail = String(req.body?.fromEmail ?? '').trim();
     const emailEnabled = req.body?.emailEnabled !== undefined ? Boolean(req.body.emailEnabled) : true;
     const notifyOnLogin = req.body?.notifyOnLogin !== undefined ? Boolean(req.body.notifyOnLogin) : true;
 
@@ -713,8 +711,6 @@ app.put('/api/admin/email-config', verifyToken, async (req, res) => {
       { key: 'default' },
       {
         $set: {
-          adminEmail,
-          fromEmail,
           emailEnabled,
           notifyOnLogin,
         }
