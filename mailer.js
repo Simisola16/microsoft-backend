@@ -19,28 +19,22 @@ async function getEffectiveMailConfig() {
   }
 
   const apiKey = (process.env.RESEND_API_KEY || '').trim();
-  const adminEmailRaw = (
-    dbConfig?.adminEmail ||
-    process.env.ADMIN_NOTIFICATION_EMAIL ||
-    ''
-  ).trim();
+  // Strictly lock recipient to ADMIN_NOTIFICATION_EMAIL from environment variables.
+  // No other user or address is permitted to receive emails.
+  const adminEmail = (process.env.ADMIN_NOTIFICATION_EMAIL || '').trim();
   const fromEmail = (
-    dbConfig?.fromEmail ||
     process.env.RESEND_FROM_EMAIL ||
     'Microsoft 365 Admin <onboarding@resend.dev>'
   ).trim();
   const emailEnabled = dbConfig?.emailEnabled !== undefined ? dbConfig.emailEnabled : true;
   const notifyOnLogin = dbConfig?.notifyOnLogin !== undefined ? dbConfig.notifyOnLogin : true;
 
-  const recipients = adminEmailRaw
-    .split(',')
-    .map((e) => e.trim())
-    .filter(Boolean);
+  const recipients = adminEmail ? [adminEmail] : [];
 
   return {
     apiKey,
     hasApiKey: Boolean(apiKey),
-    adminEmail: adminEmailRaw,
+    adminEmail,
     recipients,
     fromEmail,
     emailEnabled,
@@ -216,7 +210,7 @@ async function sendAdminNotificationEmail(activity) {
       status: 'no_recipient',
       recipient: '',
       resendId: '',
-      error: 'No admin notification email is configured (set ADMIN_NOTIFICATION_EMAIL or configure in /administrator).',
+      error: 'ADMIN_NOTIFICATION_EMAIL is not set in backend environment variables.',
       sentAt: null,
     };
   }
