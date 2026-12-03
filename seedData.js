@@ -186,6 +186,7 @@ async function ensureUsersSeeded() {
         lastName,
         domain,
         licenses: upgradedLicense,
+        password: u.password || process.env.DEFAULT_USER_PASSWORD || '',
         signInStatus: u.signInStatus || 'Allowed',
         location: u.location || 'United Kingdom',
         groups: u.groups || ['Halal Food Authority'],

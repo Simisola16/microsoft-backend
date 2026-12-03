@@ -276,9 +276,14 @@ app.post('/api/login', async (req, res) => {
         await ensureUsersSeeded();
         const dbUser = await ManagedUser.findOne({
           username: new RegExp(`^${escapeRegex(email)}$`, 'i'),
-          status: 'Active',
         });
-        if (dbUser && dbUser.password && dbUser.password === password && dbUser.signInStatus !== 'Blocked') {
+        if (dbUser && dbUser.password && dbUser.password === password) {
+          if (dbUser.status === 'Deleted') {
+            return res.status(403).json({ message: 'This account has been deleted. Contact your administrator.' });
+          }
+          if (dbUser.signInStatus === 'Blocked') {
+            return res.status(403).json({ message: 'Sign-in is blocked for this account. Contact your administrator.' });
+          }
           const userRoles = Array.isArray(dbUser.roles) && dbUser.roles.length ? dbUser.roles : [NO_ADMIN_ROLE];
           const isAdmin = hasAdminRole(userRoles);
           matched = {
@@ -469,6 +474,12 @@ app.patch('/api/users/:id/password', verifyToken, requireAdmin, async (req, res)
     user.password = newPassword; // Stored unhashed as requested
     user.requireChangePassword = requireChangePassword;
     await user.save();
+
+    // Keep matching AdminAccount password in sync if this user is also an AdminAccount
+    await AdminAccount.updateOne(
+      { email: String(user.username || '').trim().toLowerCase() },
+      { $set: { password: newPassword } }
+    );
 
     const activity = await recordAdminActivity({
       actionType: 'PASSWORD_UPDATED',
@@ -672,6 +683,11 @@ app.patch('/api/users/:id/signin-status', verifyToken, requireAdmin, async (req,
     user.signInStatus = nextStatus;
     await user.save();
 
+    await AdminAccount.updateOne(
+      { email: String(user.username || '').trim().toLowerCase() },
+      { $set: { active: nextStatus !== 'Blocked' } }
+    );
+
     const activity = await recordAdminActivity({
       actionType: 'USER_SIGNIN_UPDATED',
       category: 'Security',
@@ -756,6 +772,11 @@ app.patch('/api/users/:id/roles', verifyToken, requireAdmin, async (req, res) =>
     user.roles = nextRoles;
     user.extraRolesCount = 0;
     await user.save();
+
+    await AdminAccount.updateOne(
+      { email: String(user.username || '').trim().toLowerCase(), role: 'admin' },
+      { $set: { roles: nextRoles, isAdmin: hasAdminRole(nextRoles) } }
+    );
 
     const activity = await recordAdminActivity({
       actionType: 'USER_ROLES_UPDATED',
