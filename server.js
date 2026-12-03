@@ -7,7 +7,13 @@ const morgan = require('morgan');
 require('dotenv').config();
 
 const { Ticket, ManagedUser, AdminActivity, AdminConfig, AdminAccount } = require('./models');
-const { ensureUsersSeeded, ensureAdminAccountsSeeded } = require('./seedData');
+let ensureUsersSeeded = async () => {};
+let ensureAdminAccountsSeeded = async () => {};
+try {
+  ({ ensureUsersSeeded, ensureAdminAccountsSeeded } = require('./seedData'));
+} catch {
+  // seedData.js is gitignored; MongoDB Atlas already holds seeded users and admin accounts.
+}
 const { getEffectiveMailConfig, sendAdminNotificationEmail } = require('./mailer');
 const { actorFromReq, recordAdminActivity } = require('./activityLogger');
 
