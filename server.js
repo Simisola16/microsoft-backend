@@ -1113,6 +1113,38 @@ app.patch('/api/settings', verifyToken, requireAdmin, async (req, res) => {
   }
 });
 
+// Request Change to Nonprofit (from Purchase services)
+app.post('/api/billing/request-nonprofit', verifyToken, async (req, res) => {
+  try {
+    const accountName = String(req.body?.accountName || 'Halal Food Foundation').trim();
+    const activity = await recordAdminActivity({
+      actionType: 'NONPROFIT_CHANGE_REQUESTED',
+      category: 'Billing',
+      title: 'Change to Nonprofit requested',
+      description: `${req.user?.name || req.user?.email || 'User'} clicked "Change to Non profit" for ${accountName}.`,
+      actor: actorFromReq(req),
+      target: {
+        displayName: accountName,
+        username: req.user?.email || '',
+      },
+      details: {
+        billingAccount: accountName,
+        requestedChange: 'Change to Non profit',
+        requestedBy: `${req.user?.name || 'User'} (${req.user?.email || ''})`,
+        status: 'Pending (several hours to take effect)',
+      },
+    });
+
+    res.status(201).json({
+      message: 'Your request to change to Nonprofit has been submitted and will take several hours to take effect.',
+      activity,
+    });
+  } catch (err) {
+    console.error('Request nonprofit change error:', err);
+    res.status(500).json({ message: 'Error submitting nonprofit change request', error: err.message });
+  }
+});
+
 // User Feedback Submission (Give Feedback widget)
 app.post('/api/feedback', verifyToken, async (req, res) => {
   try {
