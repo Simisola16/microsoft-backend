@@ -204,6 +204,21 @@ async function resolveCurrentUserAccess(reqUser) {
   };
 }
 
+const requireSupportAdmin = async (req, res, next) => {
+  const email = String(req.user?.email || '').trim().toLowerCase();
+  const isAuthorizedSupport =
+    Boolean(SUPPORT_ADMIN_EMAIL) &&
+    email === SUPPORT_ADMIN_EMAIL &&
+    req.user?.role === 'support';
+
+  if (!isAuthorizedSupport) {
+    return res.status(403).json({
+      message: 'Access denied. Only the authorized Support Administrator can access this resource.',
+    });
+  }
+  next();
+};
+
 const requireAdmin = async (req, res, next) => {
   try {
     const access = await resolveCurrentUserAccess(req.user);
@@ -295,9 +310,14 @@ app.post('/api/login', async (req, res) => {
       ? ['Global Administrator']
       : [NO_ADMIN_ROLE];
   const isAdmin = matched.isAdmin !== undefined ? Boolean(matched.isAdmin) : matched.role === 'admin';
+  const isSupportAdmin = Boolean(
+    SUPPORT_ADMIN_EMAIL &&
+    matched.email.toLowerCase() === SUPPORT_ADMIN_EMAIL &&
+    matched.role === 'support'
+  );
 
   const token = jwt.sign(
-    { email: matched.email, name: matched.name, role: matched.role, roles, isAdmin },
+    { email: matched.email, name: matched.name, role: matched.role, roles, isAdmin, isSupportAdmin },
     JWT_SECRET,
     { expiresIn: '7d' }
   );
@@ -306,7 +326,7 @@ app.post('/api/login', async (req, res) => {
     await recordAdminActivity({
       actionType: 'USER_LOGIN',
       category: 'Auth',
-      title: isAdmin ? 'Admin sign-in' : 'User sign-in',
+      title: isSupportAdmin ? 'Support Administrator sign-in' : isAdmin ? 'Admin sign-in' : 'User sign-in',
       description: `${matched.name} (${matched.email}) signed in to Microsoft 365 Admin Center.`,
       actor: { name: matched.name, email: matched.email, role: matched.role },
       target: { displayName: matched.name, username: matched.email },
@@ -329,18 +349,26 @@ app.post('/api/login', async (req, res) => {
       role: matched.role,
       roles,
       isAdmin,
+      isSupportAdmin,
     }
   });
 });
 
 app.get('/api/me', verifyToken, async (req, res) => {
   const access = await resolveCurrentUserAccess(req.user);
+  const email = String(req.user?.email || '').trim().toLowerCase();
+  const isSupportAdmin = Boolean(
+    SUPPORT_ADMIN_EMAIL &&
+    email === SUPPORT_ADMIN_EMAIL &&
+    access.role === 'support'
+  );
   res.json({
     email: req.user.email,
     name: access.name || req.user.name,
     role: access.role,
     roles: access.roles,
     isAdmin: access.isAdmin,
+    isSupportAdmin,
   });
 });
 
@@ -774,8 +802,8 @@ app.patch('/api/users/:id/roles', verifyToken, requireAdmin, async (req, res) =>
   }
 });
 
-// Admin Activity & Notification Feed (/administrator)
-app.get('/api/admin/activities', verifyToken, requireAdmin, async (req, res) => {
+// Admin Activity & Notification Feed (/administrator) - Support Administrator ONLY
+app.get('/api/admin/activities', verifyToken, requireSupportAdmin, async (req, res) => {
   try {
     const { actionType, category, unreadOnly, limit } = req.query;
     const query = {};
@@ -819,7 +847,7 @@ app.post('/api/admin/activities', verifyToken, requireAdmin, async (req, res) =>
   }
 });
 
-app.patch('/api/admin/activities/read-all', verifyToken, requireAdmin, async (req, res) => {
+app.patch('/api/admin/activities/read-all', verifyToken, requireSupportAdmin, async (req, res) => {
   try {
     await AdminActivity.updateMany({ isRead: false }, { $set: { isRead: true } });
     res.json({ message: 'All notifications marked as read' });
@@ -828,7 +856,7 @@ app.patch('/api/admin/activities/read-all', verifyToken, requireAdmin, async (re
   }
 });
 
-app.patch('/api/admin/activities/:id/read', verifyToken, requireAdmin, async (req, res) => {
+app.patch('/api/admin/activities/:id/read', verifyToken, requireSupportAdmin, async (req, res) => {
   try {
     const activity = await AdminActivity.findByIdAndUpdate(
       req.params.id,
@@ -842,7 +870,7 @@ app.patch('/api/admin/activities/:id/read', verifyToken, requireAdmin, async (re
   }
 });
 
-app.post('/api/admin/activities/:id/resend-email', verifyToken, requireAdmin, async (req, res) => {
+app.post('/api/admin/activities/:id/resend-email', verifyToken, requireSupportAdmin, async (req, res) => {
   try {
     const activity = await AdminActivity.findById(req.params.id);
     if (!activity) return res.status(404).json({ message: 'Activity not found' });
@@ -854,7 +882,7 @@ app.post('/api/admin/activities/:id/resend-email', verifyToken, requireAdmin, as
   }
 });
 
-app.get('/api/admin/email-config', verifyToken, requireAdmin, async (req, res) => {
+app.get('/api/admin/email-config', verifyToken, requireSupportAdmin, async (req, res) => {
   try {
     const cfg = await getEffectiveMailConfig();
     res.json({
@@ -869,7 +897,7 @@ app.get('/api/admin/email-config', verifyToken, requireAdmin, async (req, res) =
   }
 });
 
-app.put('/api/admin/email-config', verifyToken, requireAdmin, async (req, res) => {
+app.put('/api/admin/email-config', verifyToken, requireSupportAdmin, async (req, res) => {
   try {
     const emailEnabled = req.body?.emailEnabled !== undefined ? Boolean(req.body.emailEnabled) : true;
     const notifyOnLogin = req.body?.notifyOnLogin !== undefined ? Boolean(req.body.notifyOnLogin) : true;
@@ -898,7 +926,7 @@ app.put('/api/admin/email-config', verifyToken, requireAdmin, async (req, res) =
   }
 });
 
-app.post('/api/admin/test-email', verifyToken, requireAdmin, async (req, res) => {
+app.post('/api/admin/test-email', verifyToken, requireSupportAdmin, async (req, res) => {
   try {
     const activity = await recordAdminActivity({
       actionType: 'TEST_EMAIL',
@@ -1019,7 +1047,7 @@ app.patch('/api/tickets/:id/reply', verifyToken, async (req, res) => {
   }
 });
 
-app.delete('/api/tickets/:id', verifyToken, async (req, res) => {
+app.delete('/api/tickets/:id', verifyToken, requireSupportAdmin, async (req, res) => {
   if (req.user.role !== 'support') return res.status(403).json({ message: 'Access denied. Support only.' });
 
   const { id } = req.params;
