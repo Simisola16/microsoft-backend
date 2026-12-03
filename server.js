@@ -1113,6 +1113,47 @@ app.patch('/api/settings', verifyToken, requireAdmin, async (req, res) => {
   }
 });
 
+// User Feedback Submission (Give Feedback widget)
+app.post('/api/feedback', verifyToken, async (req, res) => {
+  try {
+    const category = String(req.body?.category || 'General feedback').trim();
+    const rating = Number(req.body?.rating) || 0;
+    const message = String(req.body?.message || '').trim();
+    const canContact = Boolean(req.body?.canContact);
+    const contactEmail = String(req.body?.contactEmail || req.user?.email || '').trim();
+    const pageUrl = String(req.body?.pageUrl || '').trim();
+
+    if (!message) {
+      return res.status(400).json({ message: 'Please enter your feedback before submitting.' });
+    }
+
+    const activity = await recordAdminActivity({
+      actionType: 'FEEDBACK_SUBMITTED',
+      category: 'Support',
+      title: `User feedback: ${category}`,
+      description: `${req.user?.name || req.user?.email || 'User'} submitted feedback (${category}).`,
+      actor: actorFromReq(req),
+      target: {
+        displayName: req.user?.name || 'User',
+        username: req.user?.email || '',
+      },
+      details: {
+        category,
+        rating: rating ? `${rating} / 5` : 'Not rated',
+        message,
+        canContact: canContact ? 'Yes' : 'No',
+        contactEmail: canContact ? contactEmail : 'Not requested',
+        pageUrl: pageUrl || 'N/A',
+      },
+    });
+
+    res.status(201).json({ message: 'Thank you for your feedback!', activity });
+  } catch (err) {
+    console.error('Submit feedback error:', err);
+    res.status(500).json({ message: 'Error submitting feedback', error: err.message });
+  }
+});
+
 app.get('/', (req, res) => {
   res.send('Microsoft Admin Center Backend API is running...');
 });
