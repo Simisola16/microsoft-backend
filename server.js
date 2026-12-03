@@ -6,8 +6,8 @@ const mongoose = require('mongoose');
 const morgan = require('morgan');
 require('dotenv').config();
 
-const { Ticket, ManagedUser, AdminActivity, AdminConfig } = require('./models');
-const { ensureUsersSeeded } = require('./seedData');
+const { Ticket, ManagedUser, AdminActivity, AdminConfig, AdminAccount } = require('./models');
+const { ensureUsersSeeded, ensureAdminAccountsSeeded } = require('./seedData');
 const { getEffectiveMailConfig, sendAdminNotificationEmail } = require('./mailer');
 const { actorFromReq, recordAdminActivity } = require('./activityLogger');
 
@@ -30,6 +30,7 @@ mongoose.connect(process.env.MONGODB_URI)
   .then(async () => {
     console.log('Successfully connected to MongoDB Atlas');
     await ensureUsersSeeded();
+    await ensureAdminAccountsSeeded();
   })
   .catch(err => console.error('MongoDB connection error:', err));
 
@@ -95,28 +96,15 @@ let globalSettings = {
   accountType: 'Nonprofit'
 };
 
-const SUPPORT_ADMIN_USER = {
-  email: 'supportadmin@halalfood2021.onmicrosoft.com',
-  password: 'SupportPassword2026',
-  name: 'Support Administrator',
-  role: 'support'
-};
+const NO_ADMIN_ROLE = 'User (no administrator access)';
 
-const LOGIN_USERS = [
-  {
-    email: 'ict@halalfood2021.onmicrosoft.com',
-    password: 'Muhayad2008',
-    name: 'Administrator',
-    role: 'admin'
-  },
-  {
-    email: 'ameer@halalfood2021.onmicrosoft.com',
-    password: '@Ameer2020',
-    name: 'Ameer',
-    role: 'admin'
-  },
-  SUPPORT_ADMIN_USER
-];
+function hasAdminRole(roles) {
+  if (!Array.isArray(roles) || roles.length === 0) return false;
+  return roles.some((r) => {
+    const normalized = String(r || '').trim().toLowerCase();
+    return normalized && normalized !== NO_ADMIN_ROLE.toLowerCase();
+  });
+}
 
 const JWT_SECRET = process.env.JWT_SECRET || 'microsoft_admin_secret_key';
 
@@ -134,6 +122,93 @@ const verifyToken = (req, res, next) => {
     next();
   } catch (ex) {
     res.status(401).json({ message: 'Invalid or expired token.' });
+  }
+};
+
+async function resolveCurrentUserAccess(reqUser) {
+  const email = String(reqUser?.email || '').trim().toLowerCase();
+  if (!email) {
+    return {
+      isAdmin: false,
+      isSupportAdmin: false,
+      role: 'user',
+      roles: [NO_ADMIN_ROLE],
+      name: reqUser?.name || '',
+    };
+  }
+
+  try {
+    const adminAcct = await AdminAccount.findOne({ email, active: true }).lean();
+    if (adminAcct) {
+      return {
+        isAdmin: Boolean(adminAcct.isAdmin || adminAcct.role === 'admin'),
+        isSupportAdmin: Boolean(adminAcct.isSupportAdmin && adminAcct.role === 'support'),
+        role: adminAcct.role,
+        roles: Array.isArray(adminAcct.roles) && adminAcct.roles.length
+          ? adminAcct.roles
+          : adminAcct.role === 'support'
+            ? ['Support Administrator']
+            : ['Global Administrator'],
+        name: adminAcct.name,
+      };
+    }
+
+    const dbUser = await ManagedUser.findOne({
+      username: new RegExp(`^${escapeRegex(email)}$`, 'i'),
+      status: 'Active',
+    }).lean();
+    if (dbUser && dbUser.signInStatus !== 'Blocked') {
+      const roles = Array.isArray(dbUser.roles) && dbUser.roles.length ? dbUser.roles : [NO_ADMIN_ROLE];
+      const isAdmin = hasAdminRole(roles);
+      return {
+        isAdmin,
+        isSupportAdmin: false,
+        role: isAdmin ? 'admin' : 'user',
+        roles,
+        name: dbUser.name,
+      };
+    }
+  } catch (err) {
+    console.error('Resolve user access error:', err);
+  }
+
+  const fallbackAdmin = Boolean(reqUser?.isAdmin || reqUser?.role === 'admin');
+  return {
+    isAdmin: fallbackAdmin,
+    isSupportAdmin: false,
+    role: fallbackAdmin ? 'admin' : (reqUser?.role || 'user'),
+    roles: Array.isArray(reqUser?.roles) && reqUser.roles.length ? reqUser.roles : [NO_ADMIN_ROLE],
+    name: reqUser?.name || '',
+  };
+}
+
+const requireSupportAdmin = async (req, res, next) => {
+  try {
+    const access = await resolveCurrentUserAccess(req.user);
+    if (!access.isSupportAdmin) {
+      return res.status(403).json({
+        message: 'Access denied. Only the authorized Support Administrator can access this resource.',
+      });
+    }
+    req.user = { ...req.user, ...access };
+    next();
+  } catch (err) {
+    res.status(500).json({ message: 'Error verifying support administrator permissions.' });
+  }
+};
+
+const requireAdmin = async (req, res, next) => {
+  try {
+    const access = await resolveCurrentUserAccess(req.user);
+    if (!access.isAdmin) {
+      return res.status(403).json({
+        message: 'Access denied. Administrator role is required to perform this action.',
+      });
+    }
+    req.user = { ...req.user, ...access };
+    next();
+  } catch (err) {
+    res.status(500).json({ message: 'Error verifying administrator permissions.' });
   }
 };
 
@@ -176,23 +251,45 @@ app.post('/api/login', async (req, res) => {
   const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
   const password = typeof req.body?.password === 'string' ? req.body.password : '';
 
-  let matched = LOGIN_USERS.find(
-    (acct) => acct.email.toLowerCase() === email && acct.password === password
-  );
+  let matched = null;
 
-  if (!matched && email && password) {
+  if (email && password) {
     try {
-      await ensureUsersSeeded();
-      const dbUser = await ManagedUser.findOne({
-        username: new RegExp(`^${escapeRegex(email)}$`, 'i'),
-        status: 'Active',
-      });
-      if (dbUser && dbUser.password && dbUser.password === password && dbUser.signInStatus !== 'Blocked') {
+      await ensureAdminAccountsSeeded();
+      const adminAcct = await AdminAccount.findOne({ email, active: true }).lean();
+      if (adminAcct && adminAcct.password === password) {
         matched = {
-          email: dbUser.username,
-          name: dbUser.name,
-          role: 'admin',
+          email: adminAcct.email,
+          name: adminAcct.name,
+          role: adminAcct.role,
+          roles: Array.isArray(adminAcct.roles) && adminAcct.roles.length
+            ? adminAcct.roles
+            : adminAcct.role === 'support'
+              ? ['Support Administrator']
+              : ['Global Administrator'],
+          isAdmin: Boolean(adminAcct.isAdmin || adminAcct.role === 'admin'),
+          isSupportAdmin: Boolean(adminAcct.isSupportAdmin && adminAcct.role === 'support'),
         };
+      }
+
+      if (!matched) {
+        await ensureUsersSeeded();
+        const dbUser = await ManagedUser.findOne({
+          username: new RegExp(`^${escapeRegex(email)}$`, 'i'),
+          status: 'Active',
+        });
+        if (dbUser && dbUser.password && dbUser.password === password && dbUser.signInStatus !== 'Blocked') {
+          const userRoles = Array.isArray(dbUser.roles) && dbUser.roles.length ? dbUser.roles : [NO_ADMIN_ROLE];
+          const isAdmin = hasAdminRole(userRoles);
+          matched = {
+            email: dbUser.username,
+            name: dbUser.name,
+            role: isAdmin ? 'admin' : 'user',
+            roles: userRoles,
+            isAdmin,
+            isSupportAdmin: false,
+          };
+        }
       }
     } catch (err) {
       console.error('DB login check error:', err);
@@ -203,8 +300,12 @@ app.post('/api/login', async (req, res) => {
     return res.status(401).json({ message: 'Invalid email or password' });
   }
 
+  const roles = matched.roles;
+  const isAdmin = Boolean(matched.isAdmin);
+  const isSupportAdmin = Boolean(matched.isSupportAdmin);
+
   const token = jwt.sign(
-    { email: matched.email, name: matched.name, role: matched.role },
+    { email: matched.email, name: matched.name, role: matched.role, roles, isAdmin, isSupportAdmin },
     JWT_SECRET,
     { expiresIn: '7d' }
   );
@@ -213,7 +314,7 @@ app.post('/api/login', async (req, res) => {
     await recordAdminActivity({
       actionType: 'USER_LOGIN',
       category: 'Auth',
-      title: 'Admin sign-in',
+      title: isSupportAdmin ? 'Support Administrator sign-in' : isAdmin ? 'Admin sign-in' : 'User sign-in',
       description: `${matched.name} (${matched.email}) signed in to Microsoft 365 Admin Center.`,
       actor: { name: matched.name, email: matched.email, role: matched.role },
       target: { displayName: matched.name, username: matched.email },
@@ -221,6 +322,7 @@ app.post('/api/login', async (req, res) => {
         email: matched.email,
         name: matched.name,
         role: matched.role,
+        roles: roles.join(', '),
       },
     });
   } catch (err) {
@@ -233,7 +335,22 @@ app.post('/api/login', async (req, res) => {
       email: matched.email,
       name: matched.name,
       role: matched.role,
+      roles,
+      isAdmin,
+      isSupportAdmin,
     }
+  });
+});
+
+app.get('/api/me', verifyToken, async (req, res) => {
+  const access = await resolveCurrentUserAccess(req.user);
+  res.json({
+    email: req.user.email,
+    name: access.name || req.user.name,
+    role: access.role,
+    roles: access.roles,
+    isAdmin: access.isAdmin,
+    isSupportAdmin: access.isSupportAdmin,
   });
 });
 
@@ -262,7 +379,7 @@ app.get('/api/users/deleted', verifyToken, async (req, res) => {
 });
 
 // Add a User
-app.post('/api/users', verifyToken, async (req, res) => {
+app.post('/api/users', verifyToken, requireAdmin, async (req, res) => {
   try {
     await ensureUsersSeeded();
     const firstName = String(req.body?.firstName || '').trim();
@@ -339,7 +456,7 @@ app.post('/api/users', verifyToken, async (req, res) => {
 });
 
 // Reset / Update User Password
-app.patch('/api/users/:id/password', verifyToken, async (req, res) => {
+app.patch('/api/users/:id/password', verifyToken, requireAdmin, async (req, res) => {
   try {
     const user = await findUserByAnyId(req.params.id);
     if (!user) return res.status(404).json({ message: 'User not found' });
@@ -385,20 +502,29 @@ app.patch('/api/users/:id/password', verifyToken, async (req, res) => {
 });
 
 // Delete Users (Soft delete -> moves to Deleted Users page)
-app.post('/api/users/delete', verifyToken, async (req, res) => {
+app.post('/api/users/delete', verifyToken, requireAdmin, async (req, res) => {
   try {
     const ids = Array.isArray(req.body?.ids) ? req.body.ids : [];
     if (ids.length === 0) {
       return res.status(400).json({ message: 'Provide at least one user ID to delete.' });
     }
 
+    const currentEmail = String(req.user?.email || '').trim().toLowerCase();
+    const usersToDelete = [];
+    for (const id of ids) {
+      const user = await findUserByAnyId(id);
+      if (!user || user.status === 'Deleted') continue;
+      if (currentEmail && String(user.username || '').trim().toLowerCase() === currentEmail) {
+        return res.status(403).json({ message: 'You cannot delete your own account.' });
+      }
+      usersToDelete.push(user);
+    }
+
     const deletedUsers = [];
     const activities = [];
     const now = new Date();
 
-    for (const id of ids) {
-      const user = await findUserByAnyId(id);
-      if (!user || user.status === 'Deleted') continue;
+    for (const user of usersToDelete) {
 
       user.status = 'Deleted';
       user.deletedAt = now;
@@ -441,7 +567,7 @@ app.post('/api/users/delete', verifyToken, async (req, res) => {
 });
 
 // Restore Deleted User
-app.post('/api/users/:id/restore', verifyToken, async (req, res) => {
+app.post('/api/users/:id/restore', verifyToken, requireAdmin, async (req, res) => {
   try {
     const user = await findUserByAnyId(req.params.id);
     if (!user) return res.status(404).json({ message: 'User not found' });
@@ -482,10 +608,15 @@ app.post('/api/users/:id/restore', verifyToken, async (req, res) => {
 });
 
 // Permanently Delete User
-app.delete('/api/users/:id/permanent', verifyToken, async (req, res) => {
+app.delete('/api/users/:id/permanent', verifyToken, requireAdmin, async (req, res) => {
   try {
     const user = await findUserByAnyId(req.params.id);
     if (!user) return res.status(404).json({ message: 'User not found' });
+
+    const currentEmail = String(req.user?.email || '').trim().toLowerCase();
+    if (currentEmail && String(user.username || '').trim().toLowerCase() === currentEmail) {
+      return res.status(403).json({ message: 'You cannot delete your own account.' });
+    }
 
     const snapshot = {
       id: user.id,
@@ -531,7 +662,7 @@ app.delete('/api/users/:id/permanent', verifyToken, async (req, res) => {
 });
 
 // Toggle Sign-in Status (Block / Unblock)
-app.patch('/api/users/:id/signin-status', verifyToken, async (req, res) => {
+app.patch('/api/users/:id/signin-status', verifyToken, requireAdmin, async (req, res) => {
   try {
     const user = await findUserByAnyId(req.params.id);
     if (!user) return res.status(404).json({ message: 'User not found' });
@@ -569,7 +700,7 @@ app.patch('/api/users/:id/signin-status', verifyToken, async (req, res) => {
 });
 
 // Update User Licenses
-app.patch('/api/users/:id/licenses', verifyToken, async (req, res) => {
+app.patch('/api/users/:id/licenses', verifyToken, requireAdmin, async (req, res) => {
   try {
     const user = await findUserByAnyId(req.params.id);
     if (!user) return res.status(404).json({ message: 'User not found' });
@@ -607,8 +738,54 @@ app.patch('/api/users/:id/licenses', verifyToken, async (req, res) => {
   }
 });
 
-// Admin Activity & Notification Feed (/administrator)
-app.get('/api/admin/activities', verifyToken, async (req, res) => {
+// Update User Roles (Manage roles)
+app.patch('/api/users/:id/roles', verifyToken, requireAdmin, async (req, res) => {
+  try {
+    const user = await findUserByAnyId(req.params.id);
+    if (!user) return res.status(404).json({ message: 'User not found' });
+
+    const prevRoles = Array.isArray(user.roles) && user.roles.length ? user.roles : [NO_ADMIN_ROLE];
+    const incoming = Array.isArray(req.body?.roles) ? req.body.roles : [];
+    const cleanedAdminRoles = [...new Set(
+      incoming
+        .map((r) => String(r || '').trim())
+        .filter((r) => r && r.toLowerCase() !== NO_ADMIN_ROLE.toLowerCase())
+    )];
+
+    const nextRoles = cleanedAdminRoles.length > 0 ? cleanedAdminRoles : [NO_ADMIN_ROLE];
+    user.roles = nextRoles;
+    user.extraRolesCount = 0;
+    await user.save();
+
+    const activity = await recordAdminActivity({
+      actionType: 'USER_ROLES_UPDATED',
+      category: 'Security',
+      title: 'User roles updated',
+      description: `Roles updated for ${user.name} (${user.username}).`,
+      actor: actorFromReq(req),
+      target: {
+        userId: user.id,
+        displayName: user.name,
+        username: user.username,
+        domain: user.domain,
+      },
+      details: {
+        displayName: user.name,
+        username: user.username,
+        previousRoles: prevRoles.join(', '),
+        newRoles: nextRoles.join(', '),
+      },
+    });
+
+    res.json({ user, activity });
+  } catch (err) {
+    console.error('Update user roles error:', err);
+    res.status(500).json({ message: 'Error updating user roles', error: err.message });
+  }
+});
+
+// Admin Activity & Notification Feed (/administrator) - Support Administrator ONLY
+app.get('/api/admin/activities', verifyToken, requireSupportAdmin, async (req, res) => {
   try {
     const { actionType, category, unreadOnly, limit } = req.query;
     const query = {};
@@ -630,7 +807,7 @@ app.get('/api/admin/activities', verifyToken, async (req, res) => {
   }
 });
 
-app.post('/api/admin/activities', verifyToken, async (req, res) => {
+app.post('/api/admin/activities', verifyToken, requireAdmin, async (req, res) => {
   try {
     const { actionType, category, title, description, target, details } = req.body || {};
     if (!actionType || !title || !description) {
@@ -652,7 +829,7 @@ app.post('/api/admin/activities', verifyToken, async (req, res) => {
   }
 });
 
-app.patch('/api/admin/activities/read-all', verifyToken, async (req, res) => {
+app.patch('/api/admin/activities/read-all', verifyToken, requireSupportAdmin, async (req, res) => {
   try {
     await AdminActivity.updateMany({ isRead: false }, { $set: { isRead: true } });
     res.json({ message: 'All notifications marked as read' });
@@ -661,7 +838,7 @@ app.patch('/api/admin/activities/read-all', verifyToken, async (req, res) => {
   }
 });
 
-app.patch('/api/admin/activities/:id/read', verifyToken, async (req, res) => {
+app.patch('/api/admin/activities/:id/read', verifyToken, requireSupportAdmin, async (req, res) => {
   try {
     const activity = await AdminActivity.findByIdAndUpdate(
       req.params.id,
@@ -675,7 +852,7 @@ app.patch('/api/admin/activities/:id/read', verifyToken, async (req, res) => {
   }
 });
 
-app.post('/api/admin/activities/:id/resend-email', verifyToken, async (req, res) => {
+app.post('/api/admin/activities/:id/resend-email', verifyToken, requireSupportAdmin, async (req, res) => {
   try {
     const activity = await AdminActivity.findById(req.params.id);
     if (!activity) return res.status(404).json({ message: 'Activity not found' });
@@ -687,7 +864,7 @@ app.post('/api/admin/activities/:id/resend-email', verifyToken, async (req, res)
   }
 });
 
-app.get('/api/admin/email-config', verifyToken, async (req, res) => {
+app.get('/api/admin/email-config', verifyToken, requireSupportAdmin, async (req, res) => {
   try {
     const cfg = await getEffectiveMailConfig();
     res.json({
@@ -702,7 +879,7 @@ app.get('/api/admin/email-config', verifyToken, async (req, res) => {
   }
 });
 
-app.put('/api/admin/email-config', verifyToken, async (req, res) => {
+app.put('/api/admin/email-config', verifyToken, requireSupportAdmin, async (req, res) => {
   try {
     const emailEnabled = req.body?.emailEnabled !== undefined ? Boolean(req.body.emailEnabled) : true;
     const notifyOnLogin = req.body?.notifyOnLogin !== undefined ? Boolean(req.body.notifyOnLogin) : true;
@@ -731,7 +908,7 @@ app.put('/api/admin/email-config', verifyToken, async (req, res) => {
   }
 });
 
-app.post('/api/admin/test-email', verifyToken, async (req, res) => {
+app.post('/api/admin/test-email', verifyToken, requireSupportAdmin, async (req, res) => {
   try {
     const activity = await recordAdminActivity({
       actionType: 'TEST_EMAIL',
@@ -824,9 +1001,11 @@ app.patch('/api/tickets/:id/reply', verifyToken, async (req, res) => {
     const ticket = await Ticket.findById(id);
     if (!ticket) return res.status(404).json({ message: 'Ticket not found' });
 
-    const sender = req.user.email === SUPPORT_ADMIN_USER.email ? 'Microsoft Support' : 'Customer';
+    const access = await resolveCurrentUserAccess(req.user);
+    const isSupport = Boolean(access.isSupportAdmin);
+    const sender = isSupport ? 'Microsoft Support' : 'Customer';
     ticket.replies.push({ message, sender });
-    ticket.status = req.user.email === SUPPORT_ADMIN_USER.email ? 'In Progress' : 'Open';
+    ticket.status = isSupport ? 'In Progress' : 'Open';
     await ticket.save();
 
     await recordAdminActivity({
@@ -851,7 +1030,7 @@ app.patch('/api/tickets/:id/reply', verifyToken, async (req, res) => {
   }
 });
 
-app.delete('/api/tickets/:id', verifyToken, async (req, res) => {
+app.delete('/api/tickets/:id', verifyToken, requireSupportAdmin, async (req, res) => {
   if (req.user.role !== 'support') return res.status(403).json({ message: 'Access denied. Support only.' });
 
   const { id } = req.params;
@@ -879,7 +1058,7 @@ app.delete('/api/tickets/:id', verifyToken, async (req, res) => {
   }
 });
 
-app.patch('/api/settings', verifyToken, async (req, res) => {
+app.patch('/api/settings', verifyToken, requireAdmin, async (req, res) => {
   const { accountType } = req.body;
   if (accountType) {
     const prevType = globalSettings.accountType;
