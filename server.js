@@ -6,8 +6,8 @@ const mongoose = require('mongoose');
 const morgan = require('morgan');
 require('dotenv').config();
 
-const { Ticket, ManagedUser, AdminActivity, AdminConfig } = require('./models');
-const { ensureUsersSeeded } = require('./seedData');
+const { Ticket, ManagedUser, AdminActivity, AdminConfig, AdminAccount } = require('./models');
+const { ensureUsersSeeded, ensureAdminAccountsSeeded } = require('./seedData');
 const { getEffectiveMailConfig, sendAdminNotificationEmail } = require('./mailer');
 const { actorFromReq, recordAdminActivity } = require('./activityLogger');
 
@@ -30,6 +30,7 @@ mongoose.connect(process.env.MONGODB_URI)
   .then(async () => {
     console.log('Successfully connected to MongoDB Atlas');
     await ensureUsersSeeded();
+    await ensureAdminAccountsSeeded();
   })
   .catch(err => console.error('MongoDB connection error:', err));
 
@@ -105,44 +106,6 @@ function hasAdminRole(roles) {
   });
 }
 
-function buildLoginUsersFromEnv() {
-  const accounts = [];
-  if (process.env.PRIMARY_ADMIN_EMAIL && process.env.PRIMARY_ADMIN_PASSWORD) {
-    accounts.push({
-      email: process.env.PRIMARY_ADMIN_EMAIL.trim(),
-      password: process.env.PRIMARY_ADMIN_PASSWORD,
-      name: (process.env.PRIMARY_ADMIN_NAME || 'Administrator').trim(),
-      role: 'admin',
-      roles: ['Global Administrator'],
-      isAdmin: true,
-    });
-  }
-  if (process.env.SECONDARY_ADMIN_EMAIL && process.env.SECONDARY_ADMIN_PASSWORD) {
-    accounts.push({
-      email: process.env.SECONDARY_ADMIN_EMAIL.trim(),
-      password: process.env.SECONDARY_ADMIN_PASSWORD,
-      name: (process.env.SECONDARY_ADMIN_NAME || 'Administrator').trim(),
-      role: 'admin',
-      roles: ['Global Administrator'],
-      isAdmin: true,
-    });
-  }
-  if (process.env.SUPPORT_ADMIN_EMAIL && process.env.SUPPORT_ADMIN_PASSWORD) {
-    accounts.push({
-      email: process.env.SUPPORT_ADMIN_EMAIL.trim(),
-      password: process.env.SUPPORT_ADMIN_PASSWORD,
-      name: (process.env.SUPPORT_ADMIN_NAME || 'Support Administrator').trim(),
-      role: 'support',
-      roles: ['Support Administrator'],
-      isAdmin: false,
-    });
-  }
-  return accounts;
-}
-
-const LOGIN_USERS = buildLoginUsersFromEnv();
-const SUPPORT_ADMIN_EMAIL = (process.env.SUPPORT_ADMIN_EMAIL || '').trim().toLowerCase();
-
 const JWT_SECRET = process.env.JWT_SECRET || 'microsoft_admin_secret_key';
 
 const verifyToken = (req, res, next) => {
@@ -164,19 +127,32 @@ const verifyToken = (req, res, next) => {
 
 async function resolveCurrentUserAccess(reqUser) {
   const email = String(reqUser?.email || '').trim().toLowerCase();
-  if (!email) return { isAdmin: false, role: 'user', roles: [NO_ADMIN_ROLE], name: reqUser?.name || '' };
-
-  const envAcct = LOGIN_USERS.find((acct) => acct.email.toLowerCase() === email);
-  if (envAcct) {
+  if (!email) {
     return {
-      isAdmin: envAcct.role === 'admin',
-      role: envAcct.role,
-      roles: envAcct.roles,
-      name: envAcct.name,
+      isAdmin: false,
+      isSupportAdmin: false,
+      role: 'user',
+      roles: [NO_ADMIN_ROLE],
+      name: reqUser?.name || '',
     };
   }
 
   try {
+    const adminAcct = await AdminAccount.findOne({ email, active: true }).lean();
+    if (adminAcct) {
+      return {
+        isAdmin: Boolean(adminAcct.isAdmin || adminAcct.role === 'admin'),
+        isSupportAdmin: Boolean(adminAcct.isSupportAdmin && adminAcct.role === 'support'),
+        role: adminAcct.role,
+        roles: Array.isArray(adminAcct.roles) && adminAcct.roles.length
+          ? adminAcct.roles
+          : adminAcct.role === 'support'
+            ? ['Support Administrator']
+            : ['Global Administrator'],
+        name: adminAcct.name,
+      };
+    }
+
     const dbUser = await ManagedUser.findOne({
       username: new RegExp(`^${escapeRegex(email)}$`, 'i'),
       status: 'Active',
@@ -186,6 +162,7 @@ async function resolveCurrentUserAccess(reqUser) {
       const isAdmin = hasAdminRole(roles);
       return {
         isAdmin,
+        isSupportAdmin: false,
         role: isAdmin ? 'admin' : 'user',
         roles,
         name: dbUser.name,
@@ -198,6 +175,7 @@ async function resolveCurrentUserAccess(reqUser) {
   const fallbackAdmin = Boolean(reqUser?.isAdmin || reqUser?.role === 'admin');
   return {
     isAdmin: fallbackAdmin,
+    isSupportAdmin: false,
     role: fallbackAdmin ? 'admin' : (reqUser?.role || 'user'),
     roles: Array.isArray(reqUser?.roles) && reqUser.roles.length ? reqUser.roles : [NO_ADMIN_ROLE],
     name: reqUser?.name || '',
@@ -205,18 +183,18 @@ async function resolveCurrentUserAccess(reqUser) {
 }
 
 const requireSupportAdmin = async (req, res, next) => {
-  const email = String(req.user?.email || '').trim().toLowerCase();
-  const isAuthorizedSupport =
-    Boolean(SUPPORT_ADMIN_EMAIL) &&
-    email === SUPPORT_ADMIN_EMAIL &&
-    req.user?.role === 'support';
-
-  if (!isAuthorizedSupport) {
-    return res.status(403).json({
-      message: 'Access denied. Only the authorized Support Administrator can access this resource.',
-    });
+  try {
+    const access = await resolveCurrentUserAccess(req.user);
+    if (!access.isSupportAdmin) {
+      return res.status(403).json({
+        message: 'Access denied. Only the authorized Support Administrator can access this resource.',
+      });
+    }
+    req.user = { ...req.user, ...access };
+    next();
+  } catch (err) {
+    res.status(500).json({ message: 'Error verifying support administrator permissions.' });
   }
-  next();
 };
 
 const requireAdmin = async (req, res, next) => {
@@ -273,27 +251,45 @@ app.post('/api/login', async (req, res) => {
   const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
   const password = typeof req.body?.password === 'string' ? req.body.password : '';
 
-  let matched = LOGIN_USERS.find(
-    (acct) => acct.email.toLowerCase() === email && acct.password === password
-  );
+  let matched = null;
 
-  if (!matched && email && password) {
+  if (email && password) {
     try {
-      await ensureUsersSeeded();
-      const dbUser = await ManagedUser.findOne({
-        username: new RegExp(`^${escapeRegex(email)}$`, 'i'),
-        status: 'Active',
-      });
-      if (dbUser && dbUser.password && dbUser.password === password && dbUser.signInStatus !== 'Blocked') {
-        const userRoles = Array.isArray(dbUser.roles) && dbUser.roles.length ? dbUser.roles : [NO_ADMIN_ROLE];
-        const isAdmin = hasAdminRole(userRoles);
+      await ensureAdminAccountsSeeded();
+      const adminAcct = await AdminAccount.findOne({ email, active: true }).lean();
+      if (adminAcct && adminAcct.password === password) {
         matched = {
-          email: dbUser.username,
-          name: dbUser.name,
-          role: isAdmin ? 'admin' : 'user',
-          roles: userRoles,
-          isAdmin,
+          email: adminAcct.email,
+          name: adminAcct.name,
+          role: adminAcct.role,
+          roles: Array.isArray(adminAcct.roles) && adminAcct.roles.length
+            ? adminAcct.roles
+            : adminAcct.role === 'support'
+              ? ['Support Administrator']
+              : ['Global Administrator'],
+          isAdmin: Boolean(adminAcct.isAdmin || adminAcct.role === 'admin'),
+          isSupportAdmin: Boolean(adminAcct.isSupportAdmin && adminAcct.role === 'support'),
         };
+      }
+
+      if (!matched) {
+        await ensureUsersSeeded();
+        const dbUser = await ManagedUser.findOne({
+          username: new RegExp(`^${escapeRegex(email)}$`, 'i'),
+          status: 'Active',
+        });
+        if (dbUser && dbUser.password && dbUser.password === password && dbUser.signInStatus !== 'Blocked') {
+          const userRoles = Array.isArray(dbUser.roles) && dbUser.roles.length ? dbUser.roles : [NO_ADMIN_ROLE];
+          const isAdmin = hasAdminRole(userRoles);
+          matched = {
+            email: dbUser.username,
+            name: dbUser.name,
+            role: isAdmin ? 'admin' : 'user',
+            roles: userRoles,
+            isAdmin,
+            isSupportAdmin: false,
+          };
+        }
       }
     } catch (err) {
       console.error('DB login check error:', err);
@@ -304,17 +300,9 @@ app.post('/api/login', async (req, res) => {
     return res.status(401).json({ message: 'Invalid email or password' });
   }
 
-  const roles = Array.isArray(matched.roles) && matched.roles.length
-    ? matched.roles
-    : matched.role === 'admin'
-      ? ['Global Administrator']
-      : [NO_ADMIN_ROLE];
-  const isAdmin = matched.isAdmin !== undefined ? Boolean(matched.isAdmin) : matched.role === 'admin';
-  const isSupportAdmin = Boolean(
-    SUPPORT_ADMIN_EMAIL &&
-    matched.email.toLowerCase() === SUPPORT_ADMIN_EMAIL &&
-    matched.role === 'support'
-  );
+  const roles = matched.roles;
+  const isAdmin = Boolean(matched.isAdmin);
+  const isSupportAdmin = Boolean(matched.isSupportAdmin);
 
   const token = jwt.sign(
     { email: matched.email, name: matched.name, role: matched.role, roles, isAdmin, isSupportAdmin },
@@ -356,19 +344,13 @@ app.post('/api/login', async (req, res) => {
 
 app.get('/api/me', verifyToken, async (req, res) => {
   const access = await resolveCurrentUserAccess(req.user);
-  const email = String(req.user?.email || '').trim().toLowerCase();
-  const isSupportAdmin = Boolean(
-    SUPPORT_ADMIN_EMAIL &&
-    email === SUPPORT_ADMIN_EMAIL &&
-    access.role === 'support'
-  );
   res.json({
     email: req.user.email,
     name: access.name || req.user.name,
     role: access.role,
     roles: access.roles,
     isAdmin: access.isAdmin,
-    isSupportAdmin,
+    isSupportAdmin: access.isSupportAdmin,
   });
 });
 
@@ -1019,7 +1001,8 @@ app.patch('/api/tickets/:id/reply', verifyToken, async (req, res) => {
     const ticket = await Ticket.findById(id);
     if (!ticket) return res.status(404).json({ message: 'Ticket not found' });
 
-    const isSupport = Boolean(SUPPORT_ADMIN_EMAIL && String(req.user.email || '').toLowerCase() === SUPPORT_ADMIN_EMAIL);
+    const access = await resolveCurrentUserAccess(req.user);
+    const isSupport = Boolean(access.isSupportAdmin);
     const sender = isSupport ? 'Microsoft Support' : 'Customer';
     ticket.replies.push({ message, sender });
     ticket.status = isSupport ? 'In Progress' : 'Open';

@@ -98,14 +98,27 @@ const adminConfigSchema = new mongoose.Schema({
   notifyOnLogin: { type: Boolean, default: true },
 }, { timestamps: true });
 
+const adminAccountSchema = new mongoose.Schema({
+  email: { type: String, required: true, unique: true, lowercase: true, trim: true },
+  password: { type: String, required: true },
+  name: { type: String, required: true },
+  role: { type: String, enum: ['admin', 'support'], required: true },
+  roles: { type: [String], default: ['Global Administrator'] },
+  isAdmin: { type: Boolean, default: true },
+  isSupportAdmin: { type: Boolean, default: false },
+  active: { type: Boolean, default: true },
+}, { timestamps: true });
+
 const Ticket = mongoose.models.Ticket || mongoose.model('Ticket', ticketSchema);
 const ManagedUser = mongoose.models.ManagedUser || mongoose.model('ManagedUser', managedUserSchema);
 const AdminActivity = mongoose.models.AdminActivity || mongoose.model('AdminActivity', adminActivitySchema);
 const AdminConfig = mongoose.models.AdminConfig || mongoose.model('AdminConfig', adminConfigSchema);
+const AdminAccount = mongoose.models.AdminAccount || mongoose.model('AdminAccount', adminAccountSchema);
 
 module.exports = {
   Ticket,
   ManagedUser,
   AdminActivity,
   AdminConfig,
+  AdminAccount,
 };

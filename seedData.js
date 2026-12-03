@@ -1,4 +1,4 @@
-const { ManagedUser } = require('./models');
+const { ManagedUser, AdminAccount } = require('./models');
 
 const LIVE_LICENSE_OVERRIDES = {
   'akbar@halalfood2021.onmicrosoft.com':
@@ -206,4 +206,44 @@ async function ensureUsersSeeded() {
   }
 }
 
-module.exports = { ensureUsersSeeded };
+async function ensureAdminAccountsSeeded() {
+  const envEntries = [
+    {
+      email: (process.env.PRIMARY_ADMIN_EMAIL || '').trim().toLowerCase(),
+      password: process.env.PRIMARY_ADMIN_PASSWORD || '',
+      name: (process.env.PRIMARY_ADMIN_NAME || 'Administrator').trim(),
+      role: 'admin',
+      roles: ['Global Administrator'],
+      isAdmin: true,
+      isSupportAdmin: false,
+    },
+    {
+      email: (process.env.SECONDARY_ADMIN_EMAIL || '').trim().toLowerCase(),
+      password: process.env.SECONDARY_ADMIN_PASSWORD || '',
+      name: (process.env.SECONDARY_ADMIN_NAME || 'Administrator').trim(),
+      role: 'admin',
+      roles: ['Global Administrator'],
+      isAdmin: true,
+      isSupportAdmin: false,
+    },
+    {
+      email: (process.env.SUPPORT_ADMIN_EMAIL || '').trim().toLowerCase(),
+      password: process.env.SUPPORT_ADMIN_PASSWORD || '',
+      name: (process.env.SUPPORT_ADMIN_NAME || 'Support Administrator').trim(),
+      role: 'support',
+      roles: ['Support Administrator'],
+      isAdmin: false,
+      isSupportAdmin: true,
+    },
+  ].filter((a) => a.email && a.password);
+
+  for (const acct of envEntries) {
+    await AdminAccount.findOneAndUpdate(
+      { email: acct.email },
+      { $setOnInsert: { ...acct, active: true } },
+      { upsert: true, new: true }
+    );
+  }
+}
+
+module.exports = { ensureUsersSeeded, ensureAdminAccountsSeeded };
