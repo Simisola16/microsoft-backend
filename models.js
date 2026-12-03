@@ -109,11 +109,36 @@ const adminAccountSchema = new mongoose.Schema({
   active: { type: Boolean, default: true },
 }, { timestamps: true });
 
+const supportChatSchema = new mongoose.Schema({
+  userEmail: { type: String, required: true, lowercase: true, trim: true, index: true },
+  userName: { type: String, default: 'User' },
+  status: { type: String, enum: ['Open', 'Closed'], default: 'Open' },
+  unreadByAdmin: { type: Number, default: 0 },
+  lastMessageAt: { type: Date, default: Date.now },
+  messages: [{
+    senderType: { type: String, enum: ['user', 'admin', 'assistant'], required: true },
+    senderName: { type: String, required: true },
+    text: { type: String, required: true },
+    createdAt: { type: Date, default: Date.now },
+  }],
+}, {
+  timestamps: true,
+  toJSON: {
+    virtuals: true,
+    transform: (doc, ret) => {
+      ret.id = ret._id.toString();
+      return ret;
+    }
+  },
+  toObject: { virtuals: true }
+});
+
 const Ticket = mongoose.models.Ticket || mongoose.model('Ticket', ticketSchema);
 const ManagedUser = mongoose.models.ManagedUser || mongoose.model('ManagedUser', managedUserSchema);
 const AdminActivity = mongoose.models.AdminActivity || mongoose.model('AdminActivity', adminActivitySchema);
 const AdminConfig = mongoose.models.AdminConfig || mongoose.model('AdminConfig', adminConfigSchema);
 const AdminAccount = mongoose.models.AdminAccount || mongoose.model('AdminAccount', adminAccountSchema);
+const SupportChat = mongoose.models.SupportChat || mongoose.model('SupportChat', supportChatSchema);
 
 module.exports = {
   Ticket,
@@ -121,4 +146,5 @@ module.exports = {
   AdminActivity,
   AdminConfig,
   AdminAccount,
+  SupportChat,
 };

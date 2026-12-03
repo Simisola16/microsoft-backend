@@ -6,7 +6,7 @@ const mongoose = require('mongoose');
 const morgan = require('morgan');
 require('dotenv').config();
 
-const { Ticket, ManagedUser, AdminActivity, AdminConfig, AdminAccount } = require('./models');
+const { Ticket, ManagedUser, AdminActivity, AdminConfig, AdminAccount, SupportChat } = require('./models');
 let ensureUsersSeeded = async () => {};
 let ensureAdminAccountsSeeded = async () => {};
 try {
@@ -1151,6 +1151,153 @@ app.post('/api/feedback', verifyToken, async (req, res) => {
   } catch (err) {
     console.error('Submit feedback error:', err);
     res.status(500).json({ message: 'Error submitting feedback', error: err.message });
+  }
+});
+
+// Live Support Chat Routes (User <-> Support Administrator)
+app.get('/api/support-chat/my', verifyToken, async (req, res) => {
+  try {
+    const userEmail = String(req.user?.email || '').trim().toLowerCase();
+    if (!userEmail) return res.status(400).json({ message: 'User email required' });
+
+    const chat = await SupportChat.findOne({ userEmail }).sort({ updatedAt: -1 });
+    if (!chat) {
+      return res.json({
+        id: null,
+        userEmail,
+        userName: req.user?.name || userEmail.split('@')[0],
+        status: 'Open',
+        messages: [],
+      });
+    }
+    res.json(chat);
+  } catch (err) {
+    console.error('Fetch user support chat error:', err);
+    res.status(500).json({ message: 'Error loading support chat', error: err.message });
+  }
+});
+
+app.post('/api/support-chat/message', verifyToken, async (req, res) => {
+  try {
+    const userEmail = String(req.user?.email || '').trim().toLowerCase();
+    const userName = String(req.user?.name || userEmail.split('@')[0] || 'User').trim();
+    const text = String(req.body?.text || '').trim();
+
+    if (!text) return res.status(400).json({ message: 'Message text is required.' });
+
+    let chat = await SupportChat.findOne({ userEmail });
+    if (!chat) {
+      chat = new SupportChat({
+        userEmail,
+        userName,
+        status: 'Open',
+        unreadByAdmin: 0,
+        messages: [],
+      });
+    }
+
+    chat.userName = userName;
+    chat.status = 'Open';
+    chat.unreadByAdmin = (chat.unreadByAdmin || 0) + 1;
+    chat.lastMessageAt = new Date();
+    chat.messages.push({
+      senderType: 'user',
+      senderName: userName,
+      text,
+      createdAt: new Date(),
+    });
+    await chat.save();
+
+    await recordAdminActivity({
+      actionType: 'SUPPORT_CHAT_MESSAGE',
+      category: 'Support',
+      title: 'New support chat message',
+      description: `${userName} (${userEmail}) sent a message in Support Assistant.`,
+      actor: actorFromReq(req),
+      target: { displayName: userName, username: userEmail },
+      details: {
+        userName,
+        userEmail,
+        message: text,
+      },
+    });
+
+    res.status(201).json(chat);
+  } catch (err) {
+    console.error('Send support chat message error:', err);
+    res.status(500).json({ message: 'Error sending chat message', error: err.message });
+  }
+});
+
+app.get('/api/admin/support-chats', verifyToken, requireSupportAdmin, async (req, res) => {
+  try {
+    const chats = await SupportChat.find().sort({ lastMessageAt: -1, updatedAt: -1 });
+    const unreadTotal = chats.reduce((sum, c) => sum + (c.unreadByAdmin || 0), 0);
+    res.json({ chats, unreadTotal });
+  } catch (err) {
+    console.error('Fetch admin support chats error:', err);
+    res.status(500).json({ message: 'Error fetching support chats', error: err.message });
+  }
+});
+
+app.patch('/api/admin/support-chats/:id/read', verifyToken, requireSupportAdmin, async (req, res) => {
+  try {
+    const chat = await SupportChat.findByIdAndUpdate(
+      req.params.id,
+      { $set: { unreadByAdmin: 0 } },
+      { returnDocument: 'after' }
+    );
+    if (!chat) return res.status(404).json({ message: 'Chat not found' });
+    res.json(chat);
+  } catch (err) {
+    res.status(500).json({ message: 'Error marking chat as read' });
+  }
+});
+
+app.post('/api/admin/support-chats/:id/reply', verifyToken, requireSupportAdmin, async (req, res) => {
+  try {
+    const senderName = String(req.body?.senderName || '').trim();
+    const text = String(req.body?.text || '').trim();
+
+    if (!senderName) {
+      return res.status(400).json({ message: 'Please enter the sender name to display to the user.' });
+    }
+    if (!text) {
+      return res.status(400).json({ message: 'Reply message is required.' });
+    }
+
+    const chat = await SupportChat.findById(req.params.id);
+    if (!chat) return res.status(404).json({ message: 'Chat not found' });
+
+    chat.messages.push({
+      senderType: 'admin',
+      senderName,
+      text,
+      createdAt: new Date(),
+    });
+    chat.unreadByAdmin = 0;
+    chat.lastMessageAt = new Date();
+    await chat.save();
+
+    res.json(chat);
+  } catch (err) {
+    console.error('Admin reply support chat error:', err);
+    res.status(500).json({ message: 'Error sending admin reply', error: err.message });
+  }
+});
+
+app.patch('/api/admin/support-chats/:id/status', verifyToken, requireSupportAdmin, async (req, res) => {
+  try {
+    const status = req.body?.status === 'Closed' ? 'Closed' : 'Open';
+    const chat = await SupportChat.findByIdAndUpdate(
+      req.params.id,
+      { $set: { status } },
+      { returnDocument: 'after' }
+    );
+    if (!chat) return res.status(404).json({ message: 'Chat not found' });
+    res.json(chat);
+  } catch (err) {
+    res.status(500).json({ message: 'Error updating chat status' });
   }
 });
 
