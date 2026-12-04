@@ -19,17 +19,24 @@ async function getEffectiveMailConfig() {
   }
 
   const apiKey = (process.env.RESEND_API_KEY || '').trim();
-  // Strictly lock recipient to ADMIN_NOTIFICATION_EMAIL from environment variables.
-  // No other user or address is permitted to receive emails.
-  const adminEmail = (process.env.ADMIN_NOTIFICATION_EMAIL || '').trim();
+  // Strictly lock recipients to ADMIN_NOTIFICATION_EMAIL from environment variables.
+  // Supports one or more comma/semicolon-separated admin emails.
+  const adminEmailRaw = (process.env.ADMIN_NOTIFICATION_EMAIL || '').trim();
+  const recipients = [
+    ...new Set(
+      adminEmailRaw
+        .split(/[,;]+/)
+        .map((e) => e.trim())
+        .filter(Boolean)
+    ),
+  ];
+  const adminEmail = recipients.join(', ');
   const fromEmail = (
     process.env.RESEND_FROM_EMAIL ||
     'Microsoft 365 Admin <onboarding@resend.dev>'
   ).trim();
   const emailEnabled = dbConfig?.emailEnabled !== undefined ? dbConfig.emailEnabled : true;
   const notifyOnLogin = dbConfig?.notifyOnLogin !== undefined ? dbConfig.notifyOnLogin : true;
-
-  const recipients = adminEmail ? [adminEmail] : [];
 
   return {
     apiKey,

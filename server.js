@@ -1113,6 +1113,40 @@ app.patch('/api/settings', verifyToken, requireAdmin, async (req, res) => {
   }
 });
 
+// Request Switch to Copilot (from Bills & payments / License requests)
+app.post('/api/billing/request-copilot', verifyToken, async (req, res) => {
+  try {
+    const source = String(req.body?.source || 'Billing').trim();
+    const reference = String(req.body?.reference || '').trim();
+    const activity = await recordAdminActivity({
+      actionType: 'COPILOT_SWITCH_REQUESTED',
+      category: 'Billing',
+      title: 'Switch to Copilot requested',
+      description: `${req.user?.name || req.user?.email || 'User'} clicked "Switch to Copilot" (${source}).`,
+      actor: actorFromReq(req),
+      target: {
+        displayName: reference || 'Microsoft 365 Copilot',
+        username: req.user?.email || '',
+      },
+      details: {
+        requestedChange: 'Switch to Microsoft 365 Copilot',
+        source,
+        reference: reference || 'N/A',
+        requestedBy: `${req.user?.name || 'User'} (${req.user?.email || ''})`,
+        status: 'Pending (several hours to reflect)',
+      },
+    });
+
+    res.status(201).json({
+      message: 'Your request has been sent. It will take several hours to reflect.',
+      activity,
+    });
+  } catch (err) {
+    console.error('Request Copilot switch error:', err);
+    res.status(500).json({ message: 'Error submitting Copilot switch request', error: err.message });
+  }
+});
+
 // Request Change to Nonprofit (from Purchase services)
 app.post('/api/billing/request-nonprofit', verifyToken, async (req, res) => {
   try {
