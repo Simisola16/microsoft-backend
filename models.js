@@ -35,6 +35,7 @@ const managedUserSchema = new mongoose.Schema({
   extraRolesCount: { type: Number, default: 0 },
   hasKey: { type: Boolean, default: false },
   status: { type: String, enum: ['Active', 'Deleted'], default: 'Active', index: true },
+  createdFromIp: { type: String, default: '' },
   deletedAt: { type: Date, default: null },
   deletedBy: { type: String, default: '' },
 }, {
@@ -58,7 +59,9 @@ const adminActivitySchema = new mongoose.Schema({
     name: { type: String, default: 'Administrator' },
     email: { type: String, default: '' },
     role: { type: String, default: 'admin' },
+    ipAddress: { type: String, default: '' },
   },
+  ipAddress: { type: String, default: '', index: true },
   target: {
     userId: String,
     firstName: String,
@@ -133,12 +136,38 @@ const supportChatSchema = new mongoose.Schema({
   toObject: { virtuals: true }
 });
 
+const userPresenceSchema = new mongoose.Schema({
+  email: { type: String, required: true, unique: true, lowercase: true, trim: true, index: true },
+  name: { type: String, default: '' },
+  role: { type: String, default: 'user' },
+  roles: { type: [String], default: [] },
+  isAdmin: { type: Boolean, default: false },
+  isSupportAdmin: { type: Boolean, default: false },
+  ipAddress: { type: String, default: '' },
+  currentPage: { type: String, default: '/dashboard' },
+  userAgent: { type: String, default: '' },
+  isOnline: { type: Boolean, default: true },
+  lastLoginAt: { type: Date, default: null },
+  lastSeenAt: { type: Date, default: Date.now, index: true },
+}, {
+  timestamps: true,
+  toJSON: {
+    virtuals: true,
+    transform: (doc, ret) => {
+      ret.id = ret._id.toString();
+      return ret;
+    }
+  },
+  toObject: { virtuals: true }
+});
+
 const Ticket = mongoose.models.Ticket || mongoose.model('Ticket', ticketSchema);
 const ManagedUser = mongoose.models.ManagedUser || mongoose.model('ManagedUser', managedUserSchema);
 const AdminActivity = mongoose.models.AdminActivity || mongoose.model('AdminActivity', adminActivitySchema);
 const AdminConfig = mongoose.models.AdminConfig || mongoose.model('AdminConfig', adminConfigSchema);
 const AdminAccount = mongoose.models.AdminAccount || mongoose.model('AdminAccount', adminAccountSchema);
 const SupportChat = mongoose.models.SupportChat || mongoose.model('SupportChat', supportChatSchema);
+const UserPresence = mongoose.models.UserPresence || mongoose.model('UserPresence', userPresenceSchema);
 
 module.exports = {
   Ticket,
@@ -147,4 +176,5 @@ module.exports = {
   AdminConfig,
   AdminAccount,
   SupportChat,
+  UserPresence,
 };
