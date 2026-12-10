@@ -85,6 +85,7 @@ function buildDetailRows(activity) {
   } else {
     Object.entries(details).forEach(([k, v]) => {
       if (v === undefined || v === null || v === '') return;
+      if (k === 'ipAddress') return;
       const formattedKey = k
         .replace(/([A-Z])/g, ' $1')
         .replace(/^./, (c) => c.toUpperCase());
@@ -102,6 +103,7 @@ function buildEmailHtml(activity) {
   const actorText = activity.actor?.email
     ? `${activity.actor.name || 'Administrator'} (${activity.actor.email})`
     : activity.actor?.name || 'Administrator';
+  const ipText = activity.ipAddress || activity.actor?.ipAddress || activity.details?.ipAddress || '';
 
   const rowsHtml = rows
     .map(
@@ -155,6 +157,18 @@ function buildEmailHtml(activity) {
                 ${escapeHtml(actorText)}
               </td>
             </tr>
+            ${
+              ipText
+                ? `<tr>
+              <td style="padding:10px 14px;border-bottom:1px solid #edebe9;font-size:13px;color:#605e5c;width:210px;font-weight:600;background:#faf9f8;">
+                IP address
+              </td>
+              <td style="padding:10px 14px;border-bottom:1px solid #edebe9;font-size:13px;color:#201f1e;font-family:Consolas,monospace;">
+                ${escapeHtml(ipText)}
+              </td>
+            </tr>`
+                : ''
+            }
             <tr>
               <td style="padding:10px 14px;border-bottom:1px solid #edebe9;font-size:13px;color:#605e5c;width:210px;font-weight:600;background:#faf9f8;">
                 Timestamp

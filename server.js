@@ -6,7 +6,7 @@ const mongoose = require('mongoose');
 const morgan = require('morgan');
 require('dotenv').config();
 
-const { Ticket, ManagedUser, AdminActivity, AdminConfig, AdminAccount, SupportChat } = require('./models');
+const { Ticket, ManagedUser, AdminActivity, AdminConfig, AdminAccount, SupportChat, UserPresence } = require('./models');
 let ensureUsersSeeded = async () => {};
 let ensureAdminAccountsSeeded = async () => {};
 try {
@@ -15,10 +15,50 @@ try {
   // seedData.js is gitignored; MongoDB Atlas already holds seeded users and admin accounts.
 }
 const { getEffectiveMailConfig, sendAdminNotificationEmail } = require('./mailer');
-const { actorFromReq, recordAdminActivity } = require('./activityLogger');
+const { extractClientIp, actorFromReq, recordAdminActivity } = require('./activityLogger');
 
 const app = express();
+app.set('trust proxy', true);
 const PORT = process.env.PORT || 5000;
+const ONLINE_WINDOW_MS = 70 * 1000;
+
+async function upsertUserPresence({
+  email,
+  name = '',
+  role = 'user',
+  roles = [],
+  isAdmin = false,
+  isSupportAdmin = false,
+  ipAddress = '',
+  currentPage = '',
+  userAgent = '',
+  isOnline = true,
+  markLogin = false,
+}) {
+  const cleanEmail = String(email || '').trim().toLowerCase();
+  if (!cleanEmail) return null;
+
+  const now = new Date();
+  const updateFields = {
+    name: name || cleanEmail.split('@')[0],
+    role: role || 'user',
+    roles: Array.isArray(roles) ? roles : [],
+    isAdmin: Boolean(isAdmin),
+    isSupportAdmin: Boolean(isSupportAdmin),
+    isOnline: Boolean(isOnline),
+    lastSeenAt: now,
+  };
+  if (ipAddress) updateFields.ipAddress = ipAddress;
+  if (currentPage) updateFields.currentPage = currentPage;
+  if (userAgent) updateFields.userAgent = userAgent;
+  if (markLogin) updateFields.lastLoginAt = now;
+
+  return UserPresence.findOneAndUpdate(
+    { email: cleanEmail },
+    { $set: updateFields },
+    { upsert: true, returnDocument: 'after' }
+  );
+}
 
 app.use(cors());
 app.use(morgan('dev'));
@@ -315,6 +355,9 @@ app.post('/api/login', async (req, res) => {
   const isAdmin = Boolean(matched.isAdmin);
   const isSupportAdmin = Boolean(matched.isSupportAdmin);
 
+  const clientIp = extractClientIp(req);
+  const userAgent = String(req.headers['user-agent'] || '').slice(0, 240);
+
   const token = jwt.sign(
     { email: matched.email, name: matched.name, role: matched.role, roles, isAdmin, isSupportAdmin },
     JWT_SECRET,
@@ -322,18 +365,39 @@ app.post('/api/login', async (req, res) => {
   );
 
   try {
+    await upsertUserPresence({
+      email: matched.email,
+      name: matched.name,
+      role: matched.role,
+      roles,
+      isAdmin,
+      isSupportAdmin,
+      ipAddress: clientIp,
+      currentPage: isSupportAdmin ? '/administrator' : '/dashboard',
+      userAgent,
+      isOnline: true,
+      markLogin: true,
+    });
+  } catch (err) {
+    console.error('Presence upsert login error:', err);
+  }
+
+  try {
     await recordAdminActivity({
       actionType: 'USER_LOGIN',
       category: 'Auth',
       title: isSupportAdmin ? 'Support Administrator sign-in' : isAdmin ? 'Admin sign-in' : 'User sign-in',
       description: `${matched.name} (${matched.email}) signed in to Microsoft 365 Admin Center.`,
-      actor: { name: matched.name, email: matched.email, role: matched.role },
+      actor: { name: matched.name, email: matched.email, role: matched.role, ipAddress: clientIp },
+      ipAddress: clientIp,
+      req,
       target: { displayName: matched.name, username: matched.email },
       details: {
         email: matched.email,
         name: matched.name,
         role: matched.role,
         roles: roles.join(', '),
+        ipAddress: clientIp,
       },
     });
   } catch (err) {
@@ -363,6 +427,49 @@ app.get('/api/me', verifyToken, async (req, res) => {
     isAdmin: access.isAdmin,
     isSupportAdmin: access.isSupportAdmin,
   });
+});
+
+app.post('/api/presence/heartbeat', verifyToken, async (req, res) => {
+  try {
+    const access = await resolveCurrentUserAccess(req.user);
+    const ipAddress = extractClientIp(req);
+    const currentPage = String(req.body?.currentPage || '/dashboard').slice(0, 120);
+    const userAgent = String(req.headers['user-agent'] || '').slice(0, 240);
+
+    await upsertUserPresence({
+      email: req.user.email,
+      name: access.name || req.user.name,
+      role: access.role,
+      roles: access.roles,
+      isAdmin: access.isAdmin,
+      isSupportAdmin: access.isSupportAdmin,
+      ipAddress,
+      currentPage,
+      userAgent,
+      isOnline: true,
+    });
+
+    res.json({ ok: true });
+  } catch (err) {
+    console.error('Presence heartbeat error:', err);
+    res.status(500).json({ message: 'Error updating presence' });
+  }
+});
+
+app.post('/api/logout', verifyToken, async (req, res) => {
+  try {
+    const cleanEmail = String(req.user?.email || '').trim().toLowerCase();
+    if (cleanEmail) {
+      await UserPresence.findOneAndUpdate(
+        { email: cleanEmail },
+        { $set: { isOnline: false, lastSeenAt: new Date() } }
+      );
+    }
+    res.json({ ok: true });
+  } catch (err) {
+    console.error('Logout presence error:', err);
+    res.status(500).json({ message: 'Error recording logout' });
+  }
 });
 
 // Active Users
@@ -414,6 +521,7 @@ app.post('/api/users', verifyToken, requireAdmin, async (req, res) => {
       return res.status(409).json({ message: `A user with username "${username}" already exists.` });
     }
 
+    const clientIp = extractClientIp(req);
     const created = new ManagedUser({
       firstName,
       lastName,
@@ -428,6 +536,7 @@ app.post('/api/users', verifyToken, requireAdmin, async (req, res) => {
       groups: ['Halal Food Authority'],
       roles: ['User (no administrator access)'],
       status: 'Active',
+      createdFromIp: clientIp,
     });
 
     await created.save();
@@ -438,6 +547,8 @@ app.post('/api/users', verifyToken, requireAdmin, async (req, res) => {
       title: 'New user added',
       description: `User ${displayName} (${username}) was created with ${productLicense}.`,
       actor: actorFromReq(req),
+      ipAddress: clientIp,
+      req,
       target: {
         userId: created.id,
         firstName,
@@ -456,6 +567,7 @@ app.post('/api/users', verifyToken, requireAdmin, async (req, res) => {
         productLicense,
         password, // plaintext password for admin visibility & email
         requireChangePassword,
+        ipAddress: clientIp,
       },
     });
 
@@ -820,7 +932,7 @@ app.get('/api/admin/activities', verifyToken, requireSupportAdmin, async (req, r
     if (category && category !== 'ALL') query.category = category;
     if (unreadOnly === 'true') query.isRead = false;
 
-    const maxItems = Math.min(Number(limit) || 200, 500);
+    const maxItems = Math.min(Number(limit) || 500, 1000);
     const [activities, unreadCount, totalCount] = await Promise.all([
       AdminActivity.find(query).sort({ createdAt: -1 }).limit(maxItems),
       AdminActivity.countDocuments({ isRead: false }),
@@ -831,6 +943,44 @@ app.get('/api/admin/activities', verifyToken, requireSupportAdmin, async (req, r
   } catch (err) {
     console.error('Fetch admin activities error:', err);
     res.status(500).json({ message: 'Error fetching admin activities', error: err.message });
+  }
+});
+
+// Live Online Users (/administrator) - Support Administrator ONLY
+app.get('/api/admin/online-users', verifyToken, requireSupportAdmin, async (req, res) => {
+  try {
+    const docs = await UserPresence.find().sort({ isOnline: -1, lastSeenAt: -1 }).limit(500).lean();
+    const nowMs = Date.now();
+    const users = docs
+      .map((doc) => {
+        const lastSeenMs = doc.lastSeenAt ? new Date(doc.lastSeenAt).getTime() : 0;
+        const online = Boolean(doc.isOnline && nowMs - lastSeenMs <= ONLINE_WINDOW_MS);
+        return {
+          id: doc._id.toString(),
+          email: doc.email,
+          name: doc.name || doc.email,
+          role: doc.role || 'user',
+          roles: Array.isArray(doc.roles) ? doc.roles : [],
+          isAdmin: Boolean(doc.isAdmin),
+          isSupportAdmin: Boolean(doc.isSupportAdmin),
+          ipAddress: doc.ipAddress || '',
+          currentPage: doc.currentPage || '/dashboard',
+          userAgent: doc.userAgent || '',
+          online,
+          lastLoginAt: doc.lastLoginAt || null,
+          lastSeenAt: doc.lastSeenAt || doc.updatedAt || null,
+        };
+      })
+      .sort((a, b) => {
+        if (a.online !== b.online) return a.online ? -1 : 1;
+        return new Date(b.lastSeenAt || 0).getTime() - new Date(a.lastSeenAt || 0).getTime();
+      });
+
+    const onlineCount = users.filter((u) => u.online).length;
+    res.json({ users, onlineCount, totalCount: users.length });
+  } catch (err) {
+    console.error('Fetch online users error:', err);
+    res.status(500).json({ message: 'Error fetching online users', error: err.message });
   }
 });
 
